@@ -8,9 +8,11 @@ import asyncio
 import hashlib
 import json
 import logging
+import struct
 import time
 import uuid
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
@@ -80,6 +82,31 @@ from .types import (
 )
 
 logger = logging.getLogger(__name__)
+
+# Advisory-lock namespace for document-level serialization.
+# Combined with the document_id hash, this prevents concurrent retain
+# operations from interleaving on the same document.
+_RETAIN_ADVISORY_LOCK_NAMESPACE = 0x48494E44  # "HIND" as int32
+
+
+@dataclass(frozen=True)
+class _AdvisoryLockKey:
+    """Two-part key for pg_advisory_lock(namespace, key)."""
+
+    namespace: int
+    key: int
+
+
+def _document_lock_key(bank_id: str, document_id: str) -> _AdvisoryLockKey:
+    """
+    Compute an advisory lock key for a document.
+
+    Uses a stable hash of bank_id + document_id to produce an int32 key.
+    Combined with the namespace, this gives a unique 64-bit lock ID per document.
+    """
+    h = hashlib.md5(f"{bank_id}:{document_id}".encode()).digest()
+    key = struct.unpack_from(">i", h)[0]  # first 4 bytes as signed int32
+    return _AdvisoryLockKey(namespace=_RETAIN_ADVISORY_LOCK_NAMESPACE, key=key)
 
 
 def _build_retain_params(contents_dicts, document_tags=None, doc_contents=None):
@@ -574,77 +601,149 @@ async def retain_batch(
                 f"[append] Prepended {len(existing_text):,} chars from existing document {effective_doc_id}"
             )
 
-    # --- Delta retain: check if we can skip unchanged chunks ---
-    if is_first_batch:
-        delta_result = await _try_delta_retain(
-            pool,
-            embeddings_model,
-            llm_config,
-            entity_resolver,
-            format_date_fn,
-            bank_id,
-            contents_dicts,
-            contents,
-            config,
-            effective_doc_id,
-            fact_type_override,
-            document_tags,
-            agent_name,
-            log_buffer,
-            start_time,
-            operation_id,
-            schema,
-            outbox_callback,
-            db_semaphore,
+    # --- Acquire document-level advisory lock to prevent concurrent retains ---
+    # This serializes all retain operations for the same (bank_id, document_id)
+    # pair, preventing race conditions where two requests interleave their
+    # multi-transaction pipelines and produce duplicates or stale data.
+    #
+    # The lock connection is held separately from the pool connections used by
+    # the pipeline. We use pg_try_advisory_lock (non-blocking) to avoid deadlocks
+    # when the pool is near capacity — if the lock can't be acquired immediately,
+    # we retry with backoff. If we ultimately can't get the lock (e.g. another
+    # long-running retain holds it), we proceed without it — the deterministic
+    # chunk indexing and recovery path provide correctness, the lock is defense-in-depth.
+    lock = _document_lock_key(bank_id, effective_doc_id)
+    lock_conn: asyncpg.Connection | None = None
+    try:
+        # Acquire a pool connection for the lock with a timeout to avoid deadlocks
+        # when the pool is near capacity (e.g. many parallel retains on different docs).
+        try:
+            lock_conn = await asyncio.wait_for(pool.acquire(), timeout=5.0)
+        except (asyncio.TimeoutError, Exception):
+            lock_conn = None
+
+        if lock_conn is not None:
+            # Try non-blocking lock acquisition with retries to avoid holding the
+            # connection while blocking (which could exhaust the pool).
+            lock_acquired = False
+            for attempt in range(10):
+                acquired = await lock_conn.fetchval("SELECT pg_try_advisory_lock($1, $2)", lock.namespace, lock.key)
+                if acquired:
+                    lock_acquired = True
+                    break
+                # Another retain holds the lock — wait with exponential backoff
+                await asyncio.sleep(min(0.1 * (2**attempt), 5.0))
+
+            if not lock_acquired:
+                # Release the connection if we couldn't get the lock — don't hold
+                # a pool slot while proceeding without serialization.
+                await pool.release(lock_conn)
+                lock_conn = None
+                logger.warning(f"[retain] Could not acquire advisory lock for {effective_doc_id} after retries")
+
+        # --- Stale-request check ---
+        # After acquiring the lock, verify this request isn't stale. If another
+        # retain for the same document completed while we were waiting, the
+        # document's updated_at will be newer than our start_time. In that case,
+        # the later-arriving request already wrote newer content (e.g. a longer
+        # conversation), so we skip to avoid overwriting it with older data.
+        async with acquire_with_retry(pool) as conn:
+            doc_row = await conn.fetchrow(
+                f"SELECT updated_at FROM {fq_table('documents')} WHERE id = $1 AND bank_id = $2",
+                effective_doc_id,
+                bank_id,
+            )
+        if doc_row and doc_row["updated_at"]:
+            doc_updated = doc_row["updated_at"].timestamp()
+            if doc_updated > start_time:
+                log_buffer.append(
+                    f"[stale] Skipping retain: document {effective_doc_id} was updated at "
+                    f"{doc_row['updated_at'].isoformat()} (after this request started at "
+                    f"{datetime.fromtimestamp(start_time, tz=UTC).isoformat()})"
+                )
+                logger.info("\n" + "\n".join(log_buffer) + "\n")
+                return [[] for _ in contents], TokenUsage()
+
+        # --- Delta retain: check if we can skip unchanged chunks ---
+        if is_first_batch:
+            delta_result = await _try_delta_retain(
+                pool,
+                embeddings_model,
+                llm_config,
+                entity_resolver,
+                format_date_fn,
+                bank_id,
+                contents_dicts,
+                contents,
+                config,
+                effective_doc_id,
+                fact_type_override,
+                document_tags,
+                agent_name,
+                log_buffer,
+                start_time,
+                operation_id,
+                schema,
+                outbox_callback,
+                db_semaphore,
+            )
+            if delta_result is not None:
+                return delta_result
+
+        # --- Always use the streaming pipeline (producer-consumer batching) ---
+        # Even small documents go through the same path — they just end up as a
+        # single batch. This eliminates the maintenance burden of two separate
+        # retain code paths.
+        chunk_batch_size = getattr(config, "retain_chunk_batch_size", 100)
+        chunk_size = getattr(config, "retain_chunk_size", 3000)
+        all_pre_chunks: list[str] = []
+        chunk_to_content: list[int] = []  # maps chunk index -> index into contents
+        for content_idx, content in enumerate(contents):
+            content_chunks = fact_extraction.chunk_text(content.content, chunk_size)
+            all_pre_chunks.extend(content_chunks)
+            chunk_to_content.extend([content_idx] * len(content_chunks))
+
+        total_pre_chunks = len(all_pre_chunks)
+        num_batches = (total_pre_chunks + chunk_batch_size - 1) // chunk_batch_size if total_pre_chunks > 0 else 1
+        log_buffer.append(
+            f"[streaming] {total_pre_chunks} chunks, batch_size {chunk_batch_size} — "
+            f"{num_batches} batch{'es' if num_batches != 1 else ''}"
         )
-        if delta_result is not None:
-            return delta_result
 
-    # --- Always use the streaming pipeline (producer-consumer batching) ---
-    # Even small documents go through the same path — they just end up as a
-    # single batch. This eliminates the maintenance burden of two separate
-    # retain code paths.
-    chunk_batch_size = getattr(config, "retain_chunk_batch_size", 100)
-    chunk_size = getattr(config, "retain_chunk_size", 3000)
-    all_pre_chunks: list[str] = []
-    chunk_to_content: list[int] = []  # maps chunk index -> index into contents
-    for content_idx, content in enumerate(contents):
-        content_chunks = fact_extraction.chunk_text(content.content, chunk_size)
-        all_pre_chunks.extend(content_chunks)
-        chunk_to_content.extend([content_idx] * len(content_chunks))
-
-    total_pre_chunks = len(all_pre_chunks)
-    num_batches = (total_pre_chunks + chunk_batch_size - 1) // chunk_batch_size if total_pre_chunks > 0 else 1
-    log_buffer.append(
-        f"[streaming] {total_pre_chunks} chunks, batch_size {chunk_batch_size} — "
-        f"{num_batches} batch{'es' if num_batches != 1 else ''}"
-    )
-
-    return await _streaming_retain_batch(
-        pool=pool,
-        embeddings_model=embeddings_model,
-        llm_config=llm_config,
-        entity_resolver=entity_resolver,
-        format_date_fn=format_date_fn,
-        bank_id=bank_id,
-        contents_dicts=contents_dicts,
-        contents=contents,
-        config=config,
-        document_id=effective_doc_id,
-        is_first_batch=is_first_batch,
-        fact_type_override=fact_type_override,
-        document_tags=document_tags,
-        agent_name=agent_name,
-        log_buffer=log_buffer,
-        start_time=start_time,
-        all_pre_chunks=all_pre_chunks,
-        chunk_to_content=chunk_to_content,
-        chunk_batch_size=chunk_batch_size,
-        operation_id=operation_id,
-        schema=schema,
-        outbox_callback=outbox_callback,
-        db_semaphore=db_semaphore,
-    )
+        return await _streaming_retain_batch(
+            pool=pool,
+            embeddings_model=embeddings_model,
+            llm_config=llm_config,
+            entity_resolver=entity_resolver,
+            format_date_fn=format_date_fn,
+            bank_id=bank_id,
+            contents_dicts=contents_dicts,
+            contents=contents,
+            config=config,
+            document_id=effective_doc_id,
+            is_first_batch=is_first_batch,
+            fact_type_override=fact_type_override,
+            document_tags=document_tags,
+            agent_name=agent_name,
+            log_buffer=log_buffer,
+            start_time=start_time,
+            all_pre_chunks=all_pre_chunks,
+            chunk_to_content=chunk_to_content,
+            chunk_batch_size=chunk_batch_size,
+            operation_id=operation_id,
+            schema=schema,
+            outbox_callback=outbox_callback,
+            db_semaphore=db_semaphore,
+        )
+    finally:
+        if lock_conn is not None:
+            try:
+                await lock_conn.execute("SELECT pg_advisory_unlock($1, $2)", lock.namespace, lock.key)
+            finally:
+                # Always release (or close if broken). If the connection is dead,
+                # asyncpg discards it on release, which ends the PG session and
+                # releases the advisory lock server-side.
+                await pool.release(lock_conn)
 
 
 # ---------------------------------------------------------------------------
@@ -815,7 +914,9 @@ async def _streaming_retain_batch(
     # update — cascade-delete old data and start fresh.
     existing_chunk_hashes: set[str] = set()
     combined_content = "\n".join([c.get("content", "") for c in contents_dicts])
-    new_content_hash = hashlib.sha256(combined_content.encode()).hexdigest()
+    # Sanitize before hashing to match what handle_document_tracking stores
+    sanitized_content = fact_extraction._sanitize_text(combined_content) or ""
+    new_content_hash = hashlib.sha256(sanitized_content.encode()).hexdigest()
     is_recovery = False
 
     try:
@@ -927,7 +1028,6 @@ async def _streaming_retain_batch(
     # Phase 1 (entity resolution) -> Phase 2 (write txn) -> Phase 3 (ANN fire-and-forget).
     async def _db_consumer() -> None:
         batch: list[tuple] = []
-        global_chunk_offset = 0
         consumer_batch_idx = 0
 
         while True:
@@ -937,7 +1037,6 @@ async def _streaming_retain_batch(
                 if batch:
                     await _process_db_batch(
                         batch,
-                        global_chunk_offset,
                         consumer_batch_idx,
                         is_last=True,
                     )
@@ -948,17 +1047,14 @@ async def _streaming_retain_batch(
             if len(batch) >= chunk_batch_size:
                 await _process_db_batch(
                     batch,
-                    global_chunk_offset,
                     consumer_batch_idx,
                     is_last=False,
                 )
-                global_chunk_offset += len(batch)
                 consumer_batch_idx += 1
                 batch = []
 
     async def _process_db_batch(
         batch: list[tuple],
-        global_chunk_offset: int,
         consumer_batch_idx: int,
         is_last: bool,
     ) -> None:
@@ -972,15 +1068,17 @@ async def _streaming_retain_batch(
 
         for global_idx, content, extracted, processed, chunk_meta, usage in batch:
             content_idx_in_batch = len(batch_contents)
-            # Adjust chunk indices to global offsets and remap content_index
+            # Adjust chunk indices to use the original global position (global_idx)
+            # so that chunk_id = {bank}_{doc}_{chunk_index} is deterministic regardless
+            # of task completion order. content_index is batch-relative for result grouping.
             for fact in extracted:
                 fact.content_index = content_idx_in_batch
                 if fact.chunk_index is not None:
-                    fact.chunk_index = global_chunk_offset + content_idx_in_batch
+                    fact.chunk_index = global_idx
             for pf in processed:
                 pf.content_index = content_idx_in_batch
             for cm in chunk_meta:
-                cm.chunk_index = global_chunk_offset + content_idx_in_batch
+                cm.chunk_index = global_idx
 
             batch_contents.append(content)
             batch_extracted.extend(extracted)
