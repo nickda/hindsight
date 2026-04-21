@@ -39,6 +39,7 @@ from lib.daemon import get_api_url
 from lib.state import write_state
 
 LAST_RECALL_STATE = "last_recall.json"
+VAULT_BANK_ID = "vault-knowledge"
 
 
 def read_transcript_messages(transcript_path: str) -> list:
@@ -142,7 +143,7 @@ def main():
 
     debug_log(config, f"Recalling from bank '{bank_id}', query length: {len(query)}")
 
-    # Call Hindsight recall API
+    # Call Hindsight recall API (episodic bank)
     try:
         response = client.recall(
             bank_id=bank_id,
@@ -157,23 +158,61 @@ def main():
         return
 
     results = response.get("results", [])
-    if not results:
-        debug_log(config, "No memories found")
+
+    # Vault knowledge bank recall (parallel source)
+    vault_results = []
+    vault_recall_enabled = config.get("vaultRecall", True)
+    if vault_recall_enabled:
+        vault_max_tokens = config.get("vaultRecallMaxTokens", 512)
+        try:
+            vault_response = client.recall(
+                bank_id=VAULT_BANK_ID,
+                query=query,
+                max_tokens=vault_max_tokens,
+                budget=config.get("vaultRecallBudget", "low"),
+                types=["world"],
+                timeout=8,
+            )
+            vault_results = vault_response.get("results", [])
+            debug_log(config, f"Vault recall returned {len(vault_results)} results")
+        except Exception as e:
+            debug_log(config, f"Vault recall failed (non-fatal): {e}")
+
+    if not results and not vault_results:
+        debug_log(config, "No memories or vault results found")
         return
 
-    debug_log(config, f"Injecting {len(results)} memories")
+    # Apply topK limits
+    top_k = config.get("recallTopK")
+    if top_k and isinstance(top_k, int):
+        results = results[:top_k]
 
-    # Format context message — exact match of Openclaw's format
+    vault_top_k = config.get("vaultRecallTopK", 5)
+    if vault_top_k and isinstance(vault_top_k, int):
+        vault_results = vault_results[:vault_top_k]
+
+    debug_log(config, f"Injecting {len(results)} memories + {len(vault_results)} vault results")
+
+    # Format context message
     memories_formatted = format_memories(results)
+    vault_formatted = format_memories(vault_results) if vault_results else ""
     preamble = config.get("recallPromptPreamble", "")
     current_time = format_current_time()
 
+    # Build context sections
+    sections = []
+    if preamble:
+        sections.append(preamble)
+    sections.append(f"Current time - {current_time}")
+    if memories_formatted:
+        sections.append(f"\n{memories_formatted}")
+    if vault_formatted:
+        sections.append(f"\nVault knowledge (reference material from Obsidian):\n{vault_formatted}")
+
     context_message = (
         f"<hindsight_memories>\n"
-        f"{preamble}\n"
-        f"Current time - {current_time}\n\n"
-        f"{memories_formatted}\n"
-        f"</hindsight_memories>"
+        + "\n".join(sections)
+        + "\n</hindsight_memories>"
     )
 
     # Save last recall to state for diagnostics
@@ -184,6 +223,7 @@ def main():
             "saved_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "bank_id": bank_id,
             "result_count": len(results),
+            "vault_result_count": len(vault_results),
         },
     )
 
