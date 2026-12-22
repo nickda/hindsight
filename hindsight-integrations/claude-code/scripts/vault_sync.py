@@ -14,6 +14,7 @@ Requires a running Hindsight API server.
 """
 
 import hashlib
+import urllib.parse
 import json
 import os
 import re
@@ -261,6 +262,52 @@ def sync_file(client: HindsightClient, filepath: Path, content: str, frontmatter
         return False
 
 
+def connect() -> HindsightClient:
+    """Client for the local Hindsight API; exits when it cannot be reached."""
+    config = load_config()
+
+    def _dbg(*a):
+        if config.get("debug"):
+            print("[vault_sync]", *a, file=sys.stderr)
+
+    try:
+        api_url = get_api_url(config, debug_fn=_dbg, allow_daemon_start=False)
+    except RuntimeError as e:
+        print(f"ERROR: Cannot connect to Hindsight API: {e}", file=sys.stderr)
+        sys.exit(1)
+    return HindsightClient(api_url, config.get("hindsightApiToken"))
+
+
+def reconcile_pending(client: HindsightClient, state: dict) -> int:
+    """Check the notes sent by earlier runs; drop any that never landed, so they sync again.
+
+    Retains are async: a 200 at send time proves nothing. On 2026-12-21 a run reported
+    "114 synced, 0 errors" while every extraction failed on an expired SSO token, and the
+    notes were skipped as unchanged from then on. A note stored with 0 facts is kept and
+    reported: some notes yield none, and re-sending them daily would not change that.
+    Returns how many were dropped.
+    """
+    lost = 0
+    for rel_path, entry in list(state["files"].items()):
+        if not entry.get("pending"):
+            continue
+        path = (f"/v1/default/banks/{urllib.parse.quote(BANK_ID, safe='')}"
+                f"/documents/{urllib.parse.quote(rel_path, safe='/')}")
+        try:
+            doc = client.request("GET", path, timeout=10)
+        except RuntimeError as e:
+            if "HTTP 404" in str(e):
+                del state["files"][rel_path]
+                lost += 1
+                print(f"  LOST: {rel_path} (sent earlier, never stored; syncing again)")
+            # Any other failure: leave it pending and check on the next run.
+            continue
+        entry.pop("pending", None)
+        if not doc.get("memory_unit_count"):
+            print(f"  WARN: {rel_path} stored with 0 facts")
+    return lost
+
+
 def run_sync(full: bool = False, dry_run: bool = False, stats_only: bool = False):
     """Main sync entrypoint."""
     # Discover files
@@ -278,6 +325,11 @@ def run_sync(full: bool = False, dry_run: bool = False, stats_only: bool = False
     state = load_state()
     if full:
         state["files"] = {}
+    elif not dry_run and any(e.get("pending") for e in state["files"].values()):
+        lost = reconcile_pending(connect(), state)
+        save_state(state)
+        if lost:
+            print(f"Vault sync: {lost} notes sent earlier never landed in Hindsight; syncing them again")
 
     # Determine what needs syncing
     new_files = []
@@ -314,20 +366,7 @@ def run_sync(full: bool = False, dry_run: bool = False, stats_only: bool = False
         return
 
     # Connect to Hindsight
-    config = load_config()
-
-    def _dbg(*a):
-        if config.get("debug"):
-            print("[vault_sync]", *a, file=sys.stderr)
-
-    try:
-        api_url = get_api_url(config, debug_fn=_dbg, allow_daemon_start=False)
-    except RuntimeError as e:
-        print(f"ERROR: Cannot connect to Hindsight API: {e}", file=sys.stderr)
-        sys.exit(1)
-
-    api_token = config.get("hindsightApiToken")
-    client = HindsightClient(api_url, api_token)
+    client = connect()
 
     # Ensure bank mission is set
     try:
@@ -336,8 +375,8 @@ def run_sync(full: bool = False, dry_run: bool = False, stats_only: bool = False
             mission=BANK_MISSION,
             retain_mission=RETAIN_MISSION,
         )
-    except Exception as e:
-        _dbg(f"Bank mission set failed (may already exist): {e}")
+    except Exception:
+        pass  # the bank and its mission usually exist already
 
     # Sync files
     synced = 0
@@ -351,9 +390,11 @@ def run_sync(full: bool = False, dry_run: bool = False, stats_only: bool = False
         print(f"  [{i}/{len(to_sync)}] {label}: {rel_path}")
 
         if sync_file(client, filepath, content, frontmatter):
+            # Pending until the next run finds the document stored (reconcile_pending).
             state["files"][rel_path] = {
                 "hash": content_hash,
                 "synced_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+                "pending": True,
             }
             synced += 1
         else:

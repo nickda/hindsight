@@ -234,6 +234,46 @@ def run_retain(hook_input: dict, force: bool = False) -> None:
         debug_log(config, f"Retain response: {json.dumps(response)[:200]}")
     except Exception as e:
         print(f"[Hindsight] Retain failed: {e}", file=sys.stderr)
+        _queue_for_replay(bank_id, {
+            "content": transcript,
+            "document_id": document_id,
+            "context": config.get("retainContext", "claude-code"),
+            "metadata": metadata,
+            "tags": tags,
+            "timestamp": template_vars["timestamp"],
+        })
+
+
+# A failed retain was printed and dropped: 2026-12-04 to 12-22 lost about 200 sessions that way.
+# unified-memory-mcp replays this outbox (healthcheck.sh, or its next successful retain),
+# synchronously and into its own bank, so only that bank's retains are queued here.
+OUTBOX = os.path.expanduser("~/.hindsight/outbox.jsonl")
+OUTBOX_BANK = "navitaire_projects"
+
+
+def _queue_for_replay(bank_id: str, item: dict) -> None:
+    if bank_id != OUTBOX_BANK:
+        print(f"[Hindsight] Not queued: the outbox replays into {OUTBOX_BANK}, not {bank_id}", file=sys.stderr)
+        return
+    item = {k: v for k, v in item.items() if v is not None}
+    try:
+        import fcntl
+        os.makedirs(os.path.dirname(OUTBOX), exist_ok=True)
+        while True:
+            with open(OUTBOX, "a") as f:
+                fcntl.flock(f, fcntl.LOCK_EX)
+                # Same rule as unified-memory-mcp's _queue: a drain may have renamed the
+                # file while this waited on the lock, and writing then would be lost.
+                try:
+                    still_outbox = os.fstat(f.fileno()).st_ino == os.stat(OUTBOX).st_ino
+                except FileNotFoundError:
+                    still_outbox = False
+                if still_outbox:
+                    f.write(json.dumps(item) + "\n")
+                    print(f"[Hindsight] Queued for replay in {OUTBOX}", file=sys.stderr)
+                    return
+    except OSError as e:
+        print(f"[Hindsight] Could not queue for replay: {e}", file=sys.stderr)
 
 
 def main():
