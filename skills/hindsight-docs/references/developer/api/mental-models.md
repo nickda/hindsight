@@ -150,7 +150,8 @@ hindsight mental-model create "$BANK_ID" \
 # Section 'create-mental-model-with-id' not found in api/mental-models.go
 ```
 
-:::tip
+> **💡 Tip**
+> 
 Custom IDs must be lowercase alphanumeric and may contain hyphens (e.g. `team-policies`, `q4-status`). If a mental model with that ID already exists, the request is rejected.
 ---
 
@@ -164,8 +165,11 @@ Mental models can be configured to **automatically refresh** when observations a
 |---------|------|---------|-------------|
 | `mode` | `"full"` \| `"delta"` | `"full"` | Refresh strategy. See [Refresh Mode](#refresh-mode) below. |
 | `refresh_after_consolidation` | bool | false | Automatically refresh after observations consolidation |
+| `refresh_cron` | string \| null | null | UTC 5-field cron expression for scheduled refreshes, such as `"0 3 * * *"` for daily at 03:00 UTC |
 
 When `refresh_after_consolidation` is enabled, the mental model will be re-generated every time the bank's observations are consolidated — ensuring it always reflects the latest synthesized knowledge.
+
+When `refresh_cron` is set, Hindsight checks the schedule on the server's mental-model refresh tick and refreshes the model only if memories in its scope have changed since the last refresh. `refresh_cron` and `refresh_after_consolidation` are mutually exclusive, so a model refreshes either after consolidation or on a fixed UTC schedule, not both.
 
 ### Refresh Mode
 
@@ -196,10 +200,10 @@ result = client.create_mental_model(
     bank_id=BANK_ID,
     name="Project Status",
     source_query="What is the current project status?",
-    trigger={"refresh_after_consolidation": True}
+    trigger={"refresh_cron": "0 3 * * *"}
 )
 
-# This mental model will automatically refresh when observations are updated
+# This mental model checks daily at 03:00 UTC and refreshes when scoped memories changed
 print(f"Operation ID: {result.operation_id}")
 ```
 
@@ -211,10 +215,10 @@ const result2 = await client.createMentalModel(
     BANK_ID,
     'Project Status',
     'What is the current project status?',
-    { trigger: { refreshAfterConsolidation: true } },
+    { trigger: { refreshCron: '0 3 * * *' } },
 );
 
-// This mental model will automatically refresh when observations are updated
+// This mental model checks daily at 03:00 UTC and refreshes when scoped memories changed
 console.log(`Operation ID: ${result2.operation_id}`);
 ```
 
@@ -242,7 +246,8 @@ hindsight mental-model create "$BANK_ID" \
 | **User preferences** | ✅ Enabled | Preferences evolve with new interactions |
 | **FAQ answers** | ❌ Disabled | Answers are curated, should be reviewed before updating |
 
-:::tip
+> **💡 Tip**
+> 
 Enable automatic refresh for mental models that need to stay current. Disable it for curated content where you want to review changes before they go live.
 ---
 
@@ -342,7 +347,8 @@ The `detail` parameter is also available in the MCP tools:
 {"bank_id": "my-bank", "detail": "metadata"}
 ```
 
-:::tip
+> **💡 Tip**
+> 
 Use `detail=content` for agent orientation flows. It includes everything the agent needs to understand the models without the heavyweight `reflect_response` provenance chains, which can exceed 200KB for banks with many models.
 ### Response Fields
 
@@ -398,6 +404,49 @@ Refreshing is useful when:
 - Observations have been updated
 - You want to ensure the mental model reflects current knowledge
 
+---
+
+## Clear a Mental Model
+
+Clear a mental model's content so the next refresh performs a **full re-synthesis** from scratch, regardless of the model's trigger mode.
+
+This is useful for delta-mode models that have accumulated drift over many incremental refreshes. Over time, small inaccuracies can compound as each delta refresh only sees new facts since the last. Clearing and then refreshing produces a clean baseline from all facts.
+
+### Python
+
+```python
+# Section 'clear-mental-model' not found in api/mental-models.py
+```
+
+### Node.js
+
+```javascript
+// Clear a mental model's content, then refresh for a full re-synthesis
+await client.clearMentalModel(BANK_ID, mentalModelId);
+
+// Trigger a fresh full rebuild
+const fullRefreshResult = await client.refreshMentalModel(BANK_ID, mentalModelId);
+
+console.log(`Full refresh operation ID: ${fullRefreshResult.operation_id}`);
+```
+
+### CLI
+
+```bash
+# Section 'clear-mental-model' not found in api/mental-models.sh
+```
+
+### Go
+
+```go
+# Section 'clear-mental-model' not found in api/mental-models.go
+```
+
+The clear operation is synchronous and resets the content to an empty string. The model's configuration (name, source query, trigger settings) is preserved. Since the content is now empty, the next `/refresh` call will always perform a full regeneration — even if the model's trigger mode is set to `delta`.
+
+> **💡 Tip**
+> 
+For long-lived delta-mode mental models, consider scheduling a periodic clear + refresh (e.g. every 48 hours) to keep the content accurate while still benefiting from incremental delta updates in between.
 ---
 
 ## Update a Mental Model
@@ -471,7 +520,8 @@ Mental models support the same tag system as memories. When you assign tags to a
 
 ### How tags affect mental model refresh
 
-:::warning
+> **⚠️ Warning**
+> 
 Adding tags to a mental model narrows the pool of source memories its refresh can read from. If no memories carry those tags yet, refresh will return empty content (e.g. `"I cannot find any information…"`) even though direct `reflect` on the same query works. Backfill tags on the relevant memories first, or override the default via `trigger.tags_match` / `trigger.tag_groups`.
 When a mental model is refreshed (manually or automatically), it runs an internal reflect call to regenerate its content. If the mental model has tags, that reflect call uses `all_strict` tag matching — meaning it will only read memories that carry **all** of the mental model's tags. Untagged memories are excluded.
 
@@ -492,6 +542,15 @@ This means a mental model tagged `["user:alice"]` will also pick up memories tag
 When you call `reflect` with tags, those same tags are used to filter which mental models the agent can see. A mental model is visible only if its tags overlap with the tags on the reflect request.
 
 For more details on tag matching modes (`any`, `any_strict`, `all`, `all_strict`) and worked examples, see the [Recall tags reference](./recall#tags).
+
+### Listing mental model tags
+
+`GET /v1/default/banks/{bank_id}/tags` accepts a `source` query parameter that selects which tag space to enumerate:
+
+- `source=memories` *(default)* — tags attached to memory units.
+- `source=mental_models` — tags attached to mental models in this bank.
+
+Use the `mental_models` source to populate autocomplete or filter UIs over mental-model tags, distinct from the (typically larger) memory tag set.
 
 ---
 
@@ -540,7 +599,8 @@ The endpoint returns a list of history entries, most recent first:
 
 Each entry captures the **content before the change** and when it happened. The current content is returned by the standard [Get a Mental Model](#get-a-mental-model) endpoint.
 
-:::note
+> **📝 Note**
+> 
 History tracking is enabled by default. Set `HINDSIGHT_API_ENABLE_MENTAL_MODEL_HISTORY=false` to disable it.
 ---
 

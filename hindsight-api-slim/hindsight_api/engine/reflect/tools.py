@@ -7,6 +7,7 @@ Implements hierarchical retrieval:
 3. recall - Raw facts as ground truth
 """
 
+import json
 import logging
 import uuid
 from dataclasses import replace
@@ -20,6 +21,39 @@ if TYPE_CHECKING:
     from ..memory_engine import MemoryEngine
 
 logger = logging.getLogger(__name__)
+
+
+def _prune_nulls(d: dict[str, Any]) -> dict[str, Any]:
+    """Drop keys whose value is None or an empty collection (``""``, ``[]``, ``{}``).
+
+    Reflect tools dump ``MemoryFact`` / ``ObservationResult`` via ``model_dump()``,
+    which emits every field including the many that are typically null or empty
+    (``context``, ``occurred_start``, ``metadata``, ``tags``, etc.). Stripping
+    these before serializing to JSON for the LLM cuts token cost and removes
+    fields that aren't telling the model anything.
+
+    Callers that need the *presence* of a specific field as a signal (e.g.
+    ``source_fact_ids`` for drill-down) must ensure the value is non-empty —
+    pass the upstream flag that populates it (e.g. ``source_facts_max_tokens``
+    > 0 on ``tool_search_observations``) rather than relying on Pydantic
+    emitting ``None``.
+    """
+    return {k: v for k, v in d.items() if v is not None and v != "" and v != [] and v != {}}
+
+
+def _document_metadata_from_retain_params(retain_params: Any) -> dict[str, Any] | None:
+    """Return document metadata stored under retain_params.metadata."""
+    if isinstance(retain_params, str):
+        try:
+            retain_params = json.loads(retain_params)
+        except json.JSONDecodeError:
+            return None
+
+    if not isinstance(retain_params, dict):
+        return None
+
+    metadata = retain_params.get("metadata")
+    return metadata if isinstance(metadata, dict) else None
 
 
 async def tool_search_mental_models(
@@ -135,6 +169,8 @@ async def tool_search_observations(
     last_consolidated_at: datetime | None = None,
     pending_consolidation: int = 0,
     source_facts_max_tokens: int = -1,
+    created_after: datetime | None = None,
+    created_before: datetime | None = None,
 ) -> dict[str, Any]:
     """
     Search consolidated observations using recall.
@@ -178,6 +214,8 @@ async def tool_search_observations(
         tags_match=tags_match,
         tag_groups=tag_groups,
         include_source_facts=include_source_facts,
+        created_after=created_after,
+        created_before=created_before,
         _connection_budget=1,
         _quiet=True,
         **recall_kwargs,
@@ -194,8 +232,8 @@ async def tool_search_observations(
     return {
         "query": query,
         "count": len(result.results),
-        "observations": [m.model_dump() for m in result.results],
-        "source_facts": {k: v.model_dump() for k, v in (result.source_facts or {}).items()},
+        "observations": [_prune_nulls(m.model_dump()) for m in result.results],
+        "source_facts": {k: _prune_nulls(v.model_dump()) for k, v in (result.source_facts or {}).items()},
         "is_stale": is_stale,
         "freshness": freshness,
     }
@@ -214,6 +252,8 @@ async def tool_recall(
     max_chunk_tokens: int = 1000,
     fact_types: list[str] | None = None,
     include_chunks: bool = True,
+    created_after: datetime | None = None,
+    created_before: datetime | None = None,
 ) -> dict[str, Any]:
     """
     Search memories using TEMPR retrieval.
@@ -250,6 +290,8 @@ async def tool_recall(
         tags=tags,
         tags_match=tags_match,
         tag_groups=tag_groups,
+        created_after=created_after,
+        created_before=created_before,
         _connection_budget=connection_budget,
         _quiet=True,  # Suppress logging for internal operations
         include_chunks=include_chunks,
@@ -258,8 +300,8 @@ async def tool_recall(
 
     return {
         "query": query,
-        "memories": [m.model_dump() for m in result.results],
-        "chunks": {k: v.model_dump() for k, v in (result.chunks or {}).items()},
+        "memories": [_prune_nulls(m.model_dump()) for m in result.results],
+        "chunks": {k: _prune_nulls(v.model_dump()) for k, v in (result.chunks or {}).items()},
     }
 
 
@@ -342,7 +384,7 @@ async def tool_expand(
     if all_doc_ids:
         docs = await conn.fetch(
             f"""
-            SELECT id, original_text, metadata, retain_params
+            SELECT id, original_text, retain_params
             FROM {fq_table("documents")}
             WHERE id = ANY($1) AND bank_id = $2
             """,
@@ -388,7 +430,7 @@ async def tool_expand(
                 item["document"] = {
                     "id": doc["id"],
                     "full_text": doc["original_text"],
-                    "metadata": doc["metadata"],
+                    "metadata": _document_metadata_from_retain_params(doc["retain_params"]),
                     "retain_params": doc["retain_params"],
                 }
         elif memory["document_id"] and depth == "document" and memory["document_id"] in doc_map:
@@ -397,7 +439,7 @@ async def tool_expand(
             item["document"] = {
                 "id": doc["id"],
                 "full_text": doc["original_text"],
-                "metadata": doc["metadata"],
+                "metadata": _document_metadata_from_retain_params(doc["retain_params"]),
                 "retain_params": doc["retain_params"],
             }
 

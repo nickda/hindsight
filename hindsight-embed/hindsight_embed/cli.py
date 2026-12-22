@@ -13,8 +13,7 @@ Usage:
 Environment variables:
     HINDSIGHT_API_LLM_API_KEY: Required. API key for LLM provider.
     HINDSIGHT_API_LLM_PROVIDER: Optional. LLM provider (default: "openai").
-    HINDSIGHT_API_LLM_MODEL: Optional. LLM model (default: "gpt-4o-mini").
-    HINDSIGHT_EMBED_BANK_ID: Optional. Memory bank ID (default: "default").
+    HINDSIGHT_API_LLM_MODEL: Optional. LLM model (default: provider-specific, resolved by hindsight-api).
     HINDSIGHT_EMBED_API_URL: Optional. Use external API server instead of starting local daemon.
     HINDSIGHT_EMBED_API_TOKEN: Optional. Authentication token for external API (sent as Bearer token).
     HINDSIGHT_EMBED_API_DATABASE_URL: Optional. Database URL for daemon (default: "pg0://hindsight-embed").
@@ -22,6 +21,7 @@ Environment variables:
     HINDSIGHT_EMBED_API_VERSION: Optional. hindsight-api version to use (default: matches embed version).
                                  Note: Only applies when starting daemon. To change version, stop daemon first.
     HINDSIGHT_EMBED_CLI_VERSION: Optional. hindsight CLI version to install (default: {embed_version}).
+    HINDSIGHT_EMBED_CONTROL_PORT: Optional. Port for the control center web app (default: 7878).
 """
 
 import argparse
@@ -116,40 +116,30 @@ def load_config_file():
                         os.environ[key] = value
 
 
-def get_default_model_for_provider(provider: str) -> str:
-    """Return the default model for a given provider.
-
-    Delegates to hindsight_api.config when available (same Python environment),
-    with a minimal fallback for standalone use.
-    """
-    try:
-        from hindsight_api.config import PROVIDER_DEFAULT_MODELS
-
-        return PROVIDER_DEFAULT_MODELS.get(provider, "gpt-4o-mini")
-    except ImportError:
-        return "gpt-4o-mini"
-
-
 def get_config():
-    """Get configuration from environment variables."""
+    """Get configuration from environment variables.
+
+    `llm_model` is left unset (None) when the env var is missing — the daemon's
+    hindsight-api process owns `PROVIDER_DEFAULT_MODELS` and resolves the
+    provider-keyed default itself. Duplicating that table here would silently
+    desync, and importing it from `hindsight_api.config` fails in standalone
+    venvs (e.g. `uvx hindsight-embed`) where `hindsight-api` isn't installed.
+    """
     load_config_file()
-    provider = os.environ.get("HINDSIGHT_API_LLM_PROVIDER", "openai")
-    default_model = get_default_model_for_provider(provider)
     return {
         "llm_api_key": os.environ.get("HINDSIGHT_API_LLM_API_KEY") or os.environ.get("OPENAI_API_KEY"),
-        "llm_provider": provider,
-        "llm_model": os.environ.get("HINDSIGHT_API_LLM_MODEL", default_model),
-        "bank_id": os.environ.get("HINDSIGHT_EMBED_BANK_ID", "default"),
+        "llm_provider": os.environ.get("HINDSIGHT_API_LLM_PROVIDER", "openai"),
+        "llm_model": os.environ.get("HINDSIGHT_API_LLM_MODEL"),
     }
 
 
-# Provider choices for interactive configure: (provider_id, default_model, env_key_name)
-PROVIDER_DEFAULTS = {
-    "openai": ("openai", get_default_model_for_provider("openai"), "OPENAI_API_KEY"),
-    "groq": ("groq", get_default_model_for_provider("groq"), "GROQ_API_KEY"),
-    "gemini": ("gemini", get_default_model_for_provider("gemini"), "GEMINI_API_KEY"),
-    "ollama": ("ollama", get_default_model_for_provider("ollama"), None),
-    "vertexai": ("vertexai", get_default_model_for_provider("vertexai"), None),
+# Provider -> API-key env var (None = no key needed)
+PROVIDER_API_KEYS = {
+    "openai": "OPENAI_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "gemini": "GEMINI_API_KEY",
+    "ollama": None,
+    "vertexai": None,
 }
 
 
@@ -174,7 +164,13 @@ def do_configure(args):
         # Pass port (may be None for auto-allocation/reuse)
         return _do_configure_profile_interactive(profile, port)
 
-    # Default behavior: interactive configuration for default profile
+    # Default behavior: interactive configuration for default profile.
+    # Prefer non-interactive mode when the CI/env-driven inputs are already
+    # set — otherwise Windows CI hits the interactive path (pwsh makes stdin
+    # look like a TTY) and blocks on EOF instead of using the env vars.
+    if _has_non_interactive_env():
+        return _do_configure_from_env()
+
     # If stdin is not a terminal (e.g., running via curl | bash),
     # redirect stdin from /dev/tty for interactive prompts
     original_stdin = None
@@ -194,19 +190,29 @@ def do_configure(args):
             sys.stdin = original_stdin
 
 
+def _has_non_interactive_env() -> bool:
+    """Whether the env vars required by _do_configure_from_env are already set.
+
+    Returns True when an API key is present, OR when the provider is one that
+    doesn't need a key (ollama, vertexai — the latter authenticates via a
+    service-account file path). Prevents the interactive prompt from kicking
+    in when the user clearly wants CI/scripted behavior.
+    """
+    if os.environ.get("HINDSIGHT_API_LLM_API_KEY") or os.environ.get("OPENAI_API_KEY"):
+        return True
+    return os.environ.get("HINDSIGHT_API_LLM_PROVIDER") in ("ollama", "vertexai")
+
+
 def _do_configure_from_env():
     """Non-interactive configuration from environment variables (for CI)."""
     # Check for required environment variables
     api_key = os.environ.get("HINDSIGHT_API_LLM_API_KEY") or os.environ.get("OPENAI_API_KEY")
     provider = os.environ.get("HINDSIGHT_API_LLM_PROVIDER", "openai")
 
-    if provider not in PROVIDER_DEFAULTS:
-        print(
-            f"Error: Unknown provider '{provider}'. Supported: {', '.join(PROVIDER_DEFAULTS.keys())}", file=sys.stderr
-        )
-        return 1
-
-    _, default_model, env_key = PROVIDER_DEFAULTS[provider]
+    # Don't gate on PROVIDER_API_KEYS — that's only the interactive-menu set
+    # (5 entries). hindsight-api's PROVIDER_DEFAULT_MODELS supports ~18
+    # providers (anthropic, claude-code, bedrock, openrouter, ...). Let the
+    # daemon validate; rejecting here would block valid configurations.
 
     # Check for API key (required for non-ollama and non-vertexai providers)
     # vertexai uses GCP service account credentials instead of an API key
@@ -216,40 +222,31 @@ def _do_configure_from_env():
         print("For non-interactive (CI) mode, set environment variables:", file=sys.stderr)
         print("  HINDSIGHT_API_LLM_API_KEY=<your-api-key>", file=sys.stderr)
         print(f"  HINDSIGHT_API_LLM_PROVIDER={provider}  # optional, default: openai", file=sys.stderr)
-        print(f"  HINDSIGHT_API_LLM_MODEL=<model>  # optional, default: {default_model}", file=sys.stderr)
+        print(
+            "  HINDSIGHT_API_LLM_MODEL=<model>  # optional, defaults to provider's recommended model", file=sys.stderr
+        )
         return 1
 
-    model = os.environ.get("HINDSIGHT_API_LLM_MODEL", default_model)
-    bank_id = os.environ.get("HINDSIGHT_EMBED_BANK_ID", "default")
+    model = os.environ.get("HINDSIGHT_API_LLM_MODEL")
 
     print()
     print("\033[1m\033[36m  Hindsight Embed - Non-interactive Configuration\033[0m")
     print()
     print(f"  \033[2mProvider:\033[0m {provider}")
-    print(f"  \033[2mModel:\033[0m {model}")
-    print(f"  \033[2mBank ID:\033[0m {bank_id}")
+    print(f"  \033[2mModel:\033[0m {model or '(provider default)'}")
 
     # Save configuration
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 
-    with open(CONFIG_FILE, "w") as f:
-        f.write("# Hindsight Embed Configuration\n")
-        f.write("# Generated by hindsight-embed configure (non-interactive)\n\n")
-        f.write(f"HINDSIGHT_API_LLM_PROVIDER={provider}\n")
-        f.write(f"HINDSIGHT_API_LLM_MODEL={model}\n")
-        f.write(f"HINDSIGHT_EMBED_BANK_ID={bank_id}\n")
-        if api_key:
-            f.write(f"HINDSIGHT_API_LLM_API_KEY={api_key}\n")
+    config_values = {"HINDSIGHT_API_LLM_PROVIDER": provider}
+    if model:
+        config_values["HINDSIGHT_API_LLM_MODEL"] = model
+    if api_key:
+        config_values["HINDSIGHT_API_LLM_API_KEY"] = api_key
 
-        # Force CPU mode for embeddings/reranker on macOS to avoid MPS/XPC crashes in daemon mode
-        # On Linux, users can set these to 0 to use CUDA if available
-        import platform
+    from .env_template import render_config
 
-        if platform.system() == "Darwin":  # macOS
-            f.write("\n# Daemon settings (macOS: force CPU to avoid MPS/XPC issues)\n")
-            f.write("HINDSIGHT_API_EMBEDDINGS_LOCAL_FORCE_CPU=1\n")
-            f.write("HINDSIGHT_API_RERANKER_LOCAL_FORCE_CPU=1\n")
-
+    CONFIG_FILE.write_text(render_config(config_values))
     CONFIG_FILE.chmod(0o600)
 
     print()
@@ -383,7 +380,7 @@ def _do_configure_interactive(profile_name: str | None = None, port: int | None 
         print("\n\033[33m⚠\033[0m Configuration cancelled.")
         return 1
 
-    _, default_model, env_key = PROVIDER_DEFAULTS[provider]
+    env_key = PROVIDER_API_KEYS[provider]
     print()
 
     # API key
@@ -404,35 +401,22 @@ def _do_configure_interactive(profile_name: str | None = None, port: int | None 
                 return 1
             print()
 
-    # Model selection
-    model = _prompt_text("Model name", default=default_model)
+    # Empty = let the daemon pick the provider default (PROVIDER_DEFAULT_MODELS)
+    model = _prompt_text("Model name (leave empty for provider default)")
     if model is None:
         return 1
     print()
 
-    # Bank ID
-    bank_id = _prompt_text("Memory bank ID", default="default")
-    if bank_id is None:
-        return 1
-
     # Save configuration
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
 
-    # Prepare config dict
     config_dict = {
         "HINDSIGHT_API_LLM_PROVIDER": provider,
-        "HINDSIGHT_API_LLM_MODEL": model,
-        "HINDSIGHT_EMBED_BANK_ID": bank_id,
     }
+    if model:
+        config_dict["HINDSIGHT_API_LLM_MODEL"] = model
     if api_key:
         config_dict["HINDSIGHT_API_LLM_API_KEY"] = api_key
-
-    # Force CPU mode for embeddings/reranker on macOS to avoid MPS/XPC crashes in daemon mode
-    import platform
-
-    if platform.system() == "Darwin":  # macOS
-        config_dict["HINDSIGHT_API_EMBEDDINGS_LOCAL_FORCE_CPU"] = "1"
-        config_dict["HINDSIGHT_API_RERANKER_LOCAL_FORCE_CPU"] = "1"
 
     if profile_name:
         # Create named profile
@@ -446,11 +430,9 @@ def _do_configure_interactive(profile_name: str | None = None, port: int | None 
             return 1
     else:
         # Save to default profile
-        with open(CONFIG_FILE, "w") as f:
-            f.write("# Hindsight Embed Configuration\n")
-            f.write("# Generated by hindsight-embed configure\n\n")
-            for key, value in config_dict.items():
-                f.write(f"{key}={value}\n")
+        from .env_template import render_config
+
+        CONFIG_FILE.write_text(render_config(config_dict))
         CONFIG_FILE.chmod(0o600)
 
     # Stop existing daemon if running (it needs to pick up new config)
@@ -466,7 +448,6 @@ def _do_configure_interactive(profile_name: str | None = None, port: int | None 
         "llm_api_key": api_key,
         "llm_provider": provider,
         "llm_model": model,
-        "bank_id": bank_id,
     }
     if daemon_client.ensure_daemon_running(new_config, daemon_profile):
         print("  \033[32m✓ Daemon started\033[0m")
@@ -702,16 +683,16 @@ def do_daemon(args, config: dict, logger):
 def do_ui(args, config: dict, logger):
     """Handle UI subcommands."""
     from . import daemon_client
-    from .profile_manager import UI_PORT_OFFSET, ProfileManager
+    from .profile_manager import ProfileManager
 
     profile = args.profile
     ui_port = getattr(args, "port", None)
     hostname = getattr(args, "hostname", "0.0.0.0")
 
-    # Resolve default UI port
+    # Resolve default UI port (from the profile's .env, else API + offset)
     pm = ProfileManager()
     paths = pm.resolve_profile_paths(profile or "")
-    default_ui_port = paths.port + UI_PORT_OFFSET
+    default_ui_port = paths.ui_port
 
     if args.ui_command == "start":
         from rich.console import Console
@@ -954,6 +935,124 @@ def _do_configure_profile_interactive(profile_name: str, port: int | None) -> in
 
     # Use the same interactive flow as default profile but save to named profile
     return _do_configure_interactive(profile_name, port)
+
+
+def do_control(args) -> int:
+    """Handle control-center subcommands (start/stop/status/logs).
+
+    The control center is a persistent, localhost-only web app that writes
+    profile config (the LLM wizard) and supervises the daemon. It runs as its
+    own detached process, so it survives daemon restarts.
+    """
+    from rich.console import Console
+    from rich.panel import Panel
+    from rich.text import Text
+
+    from .control_center import (
+        control_status,
+        resolve_control_port,
+        start_control_center,
+        stop_control_center,
+    )
+    from .control_center.lifecycle import log_file
+
+    console = Console()
+    port = getattr(args, "port", None) or resolve_control_port()
+    command = args.control_command
+
+    if command == "start":
+        result = start_control_center(port, open_browser=not getattr(args, "no_open", False))
+        if not result.ok:
+            console.print(
+                Panel(
+                    Text(result.message, style="red"), title="[bold red]✗ Control Center[/bold red]", border_style="red"
+                )
+            )
+            return 1
+        body = Text()
+        body.append(
+            "Control center already running\n\n" if result.already_running else "Control center started\n\n",
+            style="green bold",
+        )
+        body.append("  Open: ", style="dim")
+        body.append(f"{result.url}\n", style="cyan")
+        body.append("  Logs: ", style="dim")
+        body.append(str(log_file()), style="")
+        console.print(
+            Panel(
+                body,
+                title=f"[bold green]✓ Control Center[/bold green] [dim](:{port})[/dim]",
+                border_style="green",
+                padding=(1, 2),
+            )
+        )
+        return 0
+
+    if command == "stop":
+        if stop_control_center(port):
+            console.print(
+                Panel(
+                    Text("Control center stopped", style="green"),
+                    title="[bold green]✓ Control Center[/bold green]",
+                    border_style="green",
+                )
+            )
+            return 0
+        console.print(
+            Panel(
+                Text("Failed to stop control center", style="red"),
+                title="[bold red]✗ Error[/bold red]",
+                border_style="red",
+            )
+        )
+        return 1
+
+    if command == "status":
+        status = control_status(port)
+        if status.running:
+            body = Text()
+            body.append("Control center is running\n\n", style="green bold")
+            body.append("  URL: ", style="dim")
+            body.append(f"http://localhost:{status.port}\n", style="cyan")
+            console.print(
+                Panel(
+                    body,
+                    title=f"[bold green]✓ Control Center[/bold green] [dim](:{status.port})[/dim]",
+                    border_style="green",
+                    padding=(1, 2),
+                )
+            )
+            return 0
+        console.print(
+            Panel(
+                Text("Control center is not running", style="dim"),
+                title="[bold]Control Center[/bold]",
+                border_style="dim",
+            )
+        )
+        return 1
+
+    if command == "logs":
+        log_path = log_file()
+        if not log_path.exists():
+            print("No control center logs found", file=sys.stderr)
+            print(f"  Expected at: {log_path}")
+            return 1
+        if getattr(args, "follow", False):
+            import subprocess
+
+            try:
+                subprocess.run(["tail", "-f", str(log_path)])
+            except KeyboardInterrupt:
+                pass
+            return 0
+        with open(log_path) as f:
+            for line in f.readlines()[-getattr(args, "lines", 50) :]:
+                print(line, end="")
+        return 0
+
+    print("Usage: hindsight-embed control {start|stop|status|logs}", file=sys.stderr)
+    return 1
 
 
 def do_profile_command(args: list[str]) -> int:
@@ -1353,6 +1452,17 @@ def do_profile_command(args: list[str]) -> int:
 
 def main():
     """Main entry point."""
+    # Windows defaults stdout/stderr to the legacy cp1252 codec, which crashes
+    # on the Unicode glyphs (✓, box-drawing, etc.) used throughout Rich-rendered
+    # output. Reconfigure to UTF-8 before the first print. `errors="replace"`
+    # keeps the CLI from dying on an unexpected character (e.g. a redirected
+    # pipe) — glyphs that can't be rendered become '?' rather than raising.
+    if sys.platform == "win32":
+        for stream in (sys.stdout, sys.stderr):
+            reconfigure = getattr(stream, "reconfigure", None)
+            if reconfigure is not None:
+                reconfigure(encoding="utf-8", errors="replace")
+
     # Use argparse to properly parse global flags
     # Create a parent parser for global --profile/-p flag
     parent_parser = argparse.ArgumentParser(add_help=False)
@@ -1389,6 +1499,11 @@ def main():
                 action="append",
                 help="Environment variable (KEY=VALUE, can be repeated)",
             )
+            parser.add_argument(
+                "--web",
+                action="store_true",
+                help="Launch the browser-based control center wizard instead of the terminal prompts",
+            )
             args = parser.parse_args(remaining_args[1:])  # Skip 'configure' itself
 
             # If --profile was consumed by parent_parser, use global_profile
@@ -1396,6 +1511,11 @@ def main():
                 args.profile = global_profile
 
             logger = setup_logging(False)
+            if getattr(args, "web", False):
+                # Delegate to the control center: a persistent local web UI
+                # that writes config and supervises the daemon.
+                control_args = argparse.Namespace(control_command="start", port=None, no_open=False)
+                sys.exit(do_control(control_args))
             exit_code = do_configure(args)
             sys.exit(exit_code)
 
@@ -1448,6 +1568,28 @@ def main():
             config = get_config()
             exit_code = do_ui(args, config, logger)
             sys.exit(exit_code)
+
+        # Handle control-center subcommands
+        if command == "control":
+            parser = argparse.ArgumentParser(prog="hindsight-embed control")
+            subparsers = parser.add_subparsers(dest="control_command")
+            start_parser = subparsers.add_parser("start", help="Start the control center web app")
+            start_parser.add_argument("--port", type=int, help="Port for the control center (default: 7878)")
+            start_parser.add_argument("--no-open", action="store_true", help="Don't open the browser automatically")
+            stop_parser = subparsers.add_parser("stop", help="Stop the control center")
+            stop_parser.add_argument("--port", type=int, help="Port the control center is running on")
+            status_parser = subparsers.add_parser("status", help="Check control center status")
+            status_parser.add_argument("--port", type=int, help="Port to check")
+            logs_parser = subparsers.add_parser("logs", help="View control center logs")
+            logs_parser.add_argument("--follow", "-f", action="store_true")
+            logs_parser.add_argument("--lines", "-n", type=int, default=50)
+
+            args = parser.parse_args(remaining_args[1:])
+            if not args.control_command:
+                parser.print_help()
+                sys.exit(1)
+            setup_logging(False)
+            sys.exit(do_control(args))
 
         # Handle --help / -h
         if command in ("--help", "-h"):
@@ -1512,6 +1654,12 @@ UI (control plane):
     ui stop [--port PORT]                     Stop the web UI
     ui status [--port PORT]                   Check UI status
     ui logs [-f] [-n]                         View UI logs
+
+Control center (config wizard + daemon supervisor):
+    control start [--port PORT] [--no-open]   Start the local control center (default port: 7878)
+    control stop [--port PORT]                Stop the control center
+    control status [--port PORT]              Check control center status
+    control logs [-f] [-n]                    View control center logs
 
 CLI commands (forwarded to hindsight-cli):
     memory retain <bank> <content>   Store a memory

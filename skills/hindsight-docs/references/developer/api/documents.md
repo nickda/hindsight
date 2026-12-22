@@ -249,7 +249,8 @@ hindsight document update-tags my-bank meeting-2024-03-15
 # Section 'document-update' not found in api/documents.go
 ```
 
-:::info Observations are re-consolidated
+> **ℹ️ Observations are re-consolidated**
+> 
 When tags change, any consolidated observations derived from the document's memories are invalidated and queued for re-consolidation under the new tags. Co-source memories from other documents that shared those observations are also reset.
 ## Delete Document
 
@@ -301,7 +302,8 @@ hindsight document delete my-bank meeting-2024-03-15
 # Section 'document-delete' not found in api/documents.go
 ```
 
-:::warning
+> **⚠️ Warning**
+> 
 Deleting a document permanently removes all memories extracted from it. This action cannot be undone.
 ## List Documents
 
@@ -436,6 +438,11 @@ hindsight document list my-bank --tags team-a --tags team-b
   "original_text": "Alice presented the Q4 roadmap...",
   "content_hash": "abc123def456",
   "memory_unit_count": 12,
+  "nodes_by_fact_type": {
+    "world": 5,
+    "experience": 4,
+    "observation": 3
+  },
   "created_at": "2024-03-15T14:00:00Z",
   "updated_at": "2024-03-15T14:00:00Z"
 }

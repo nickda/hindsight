@@ -4,6 +4,10 @@ Large-bank recall load test (no LLM).
 Populates a synthetic bank using the real retain pipeline with a mocked LLM
 for fact extraction, then benchmarks recall latency at production scale.
 
+Supports two modes:
+  - In-process (default): uses MemoryEngine directly with mock LLM
+  - HTTP (--api-url): calls a remote Hindsight API (e.g., Docker container)
+
 Usage (run from hindsight-api/):
     cd hindsight-api
 
@@ -11,9 +15,22 @@ Usage (run from hindsight-api/):
     uv run python ../hindsight-dev/benchmarks/perf/recall_perf.py generate \\
         --bank-id recall-perf-small2 --scale small
 
-    # Benchmark recall:
+    # Benchmark recall (in-process):
     uv run python ../hindsight-dev/benchmarks/perf/recall_perf.py benchmark \\
         --bank-id recall-perf-small --query "database migration" --iterations 5
+
+    # Reproduce the slow temporal recall (PR #1958): generate a bank whose memories
+    # all cluster on one date, then force the temporal arm with a window on that date:
+    uv run python ../hindsight-dev/benchmarks/perf/recall_perf.py generate \\
+        --bank-id recall-perf-temporal --scale very-large --event-date 2025-01-15
+    uv run python ../hindsight-dev/benchmarks/perf/recall_perf.py benchmark \\
+        --bank-id recall-perf-temporal --query "database migration" \\
+        --temporal-date 2025-01-15 --iterations 5
+
+    # Benchmark recall (HTTP, against Docker):
+    uv run python ../hindsight-dev/benchmarks/perf/recall_perf.py benchmark \\
+        --bank-id recall-perf-small --query "database migration" --iterations 5 \\
+        --api-url http://localhost:8080
 
     # Clean up:
     uv run python ../hindsight-dev/benchmarks/perf/recall_perf.py clean \\
@@ -606,11 +623,11 @@ async def _insert_synthetic_observations(pool: Any, bank_id: str) -> int:
             f"""
             INSERT INTO {table} (
                 id, bank_id, text, fact_type, embedding,
-                proof_count, source_memory_ids, history,
+                proof_count, source_memory_ids,
                 tags, event_date, occurred_start, occurred_end, mentioned_at
             ) VALUES (
                 $1, $2, $3, 'observation', $4::vector,
-                1, ARRAY[$5::uuid], '[]'::jsonb,
+                1, ARRAY[$5::uuid],
                 $6, $7, $8, $9, $10
             )
             ON CONFLICT DO NOTHING
@@ -689,8 +706,22 @@ async def _wait_for_operation(pool: Any, operation_id: str, timeout: float = 864
     raise TimeoutError(f"Operation {operation_id} did not complete within {timeout}s")
 
 
-async def cmd_generate(bank_id: str, scale: str, workers: int = 16, with_observations: bool = False) -> None:
-    """Submit all content as a single async batch and process with an in-process worker."""
+async def cmd_generate(
+    bank_id: str,
+    scale: str,
+    workers: int = 16,
+    with_observations: bool = False,
+    event_date: str | None = None,
+) -> None:
+    """Submit all content as a single async batch and process with an in-process worker.
+
+    When *event_date* (YYYY-MM-DD) is given, every content item is stamped with that
+    same event_date, so all memories cluster into one narrow time range. This mirrors
+    the production pathology where a retain pipeline stamps a large batch with a single
+    date — making any temporal recall that intersects the dense zone match (near-)all
+    rows. Without it, retain defaults event_date to the wall-clock time of generation,
+    which still clusters but only loosely (spread across the generation run).
+    """
     from hindsight_api.models import RequestContext
     from hindsight_api.worker.poller import WorkerPoller
 
@@ -698,7 +729,10 @@ async def cmd_generate(bank_id: str, scale: str, workers: int = 16, with_observa
     console.print(
         f"\n[bold cyan]Generate[/bold cyan] bank=[bold]{bank_id}[/bold] scale=[bold]{scale}[/bold] workers=[bold]{workers}[/bold]"
     )
-    console.print(f"  Total items : {total_items:,}\n")
+    console.print(f"  Total items : {total_items:,}")
+    if event_date:
+        console.print(f"  Event date  : {event_date}  (all memories stamped to this date — dense temporal zone)")
+    console.print("")
 
     engine = _build_engine(disable_observations=True)
     await engine.initialize()
@@ -709,7 +743,14 @@ async def cmd_generate(bank_id: str, scale: str, workers: int = 16, with_observa
     engine._llm_config.set_response_callback(callback)
 
     # Build all content items upfront
-    all_contents = [{"content": _fill_template(FACT_TEMPLATES[i % len(FACT_TEMPLATES)])} for i in range(total_items)]
+    all_contents: list[dict[str, Any]] = [
+        {"content": _fill_template(FACT_TEMPLATES[i % len(FACT_TEMPLATES)])} for i in range(total_items)
+    ]
+    if event_date:
+        # Stamp every item with the same event_date → mentioned_at clusters at one
+        # date, reproducing the dense/near-uniform date metadata regime.
+        for item in all_contents:
+            item["event_date"] = event_date
 
     # Submit the whole batch as a single async operation (auto-splits by token budget)
     console.print(f"  Submitting {total_items:,} items as async batch…")
@@ -724,12 +765,12 @@ async def cmd_generate(bank_id: str, scale: str, workers: int = 16, with_observa
     # Start in-process worker to drain the queue
     pool = await engine._get_pool()
     poller = WorkerPoller(
-        pool=pool,
+        backend=engine._backend,
         worker_id="recall-perf-worker",
         executor=engine.execute_task,
         poll_interval_ms=200,
         max_slots=workers,
-        consolidation_max_slots=0,
+        slot_reservations={},
     )
     poller_task = asyncio.create_task(poller.run())
     console.print("  Worker     : started\n")
@@ -778,6 +819,12 @@ async def cmd_generate(bank_id: str, scale: str, workers: int = 16, with_observa
 # ---------------------------------------------------------------------------
 
 
+class _RRFCrossEncoder:
+    """Stub cross encoder that reports itself as the RRF passthrough provider."""
+
+    provider_name = "rrf"
+
+
 class _RRFReranker:
     """
     Drop-in replacement for CrossEncoderReranker that uses RRF scores only.
@@ -785,6 +832,8 @@ class _RRFReranker:
     Eliminates cross-encoder (CPU-bound ML inference) so recall timings
     reflect pure DB interaction costs.
     """
+
+    cross_encoder = _RRFCrossEncoder()
 
     async def ensure_initialized(self) -> None:
         pass
@@ -798,58 +847,155 @@ class _RRFReranker:
 
 
 # ---------------------------------------------------------------------------
+# HTTP recall (for benchmarking against a remote Hindsight API)
+# ---------------------------------------------------------------------------
+
+
+async def recall_via_http(
+    base_url: str,
+    bank_id: str,
+    query: str,
+    *,
+    fact_types: list[str] | None = None,
+    timeout: float = 60.0,
+) -> tuple[float, dict]:
+    """Send a recall request via HTTP and return (duration, response_json)."""
+    import httpx
+
+    url = f"{base_url}/v1/default/banks/{bank_id}/memories/recall"
+    payload: dict[str, Any] = {
+        "query": query,
+        "max_tokens": 4096,
+        "include_trace": True,
+        "include_chunks": True,
+        "include_entities": True,
+        "include_source_facts": True,
+    }
+    if fact_types:
+        payload["fact_types"] = fact_types
+
+    t0 = time.perf_counter()
+    async with httpx.AsyncClient(timeout=timeout) as client:
+        response = await client.post(url, json=payload)
+        response.raise_for_status()
+        result = response.json()
+    elapsed = time.perf_counter() - t0
+    return elapsed, result
+
+
+# ---------------------------------------------------------------------------
 # Subcommand: benchmark
 # ---------------------------------------------------------------------------
 
 
+def _augment_query_with_temporal(query: str, temporal_date: str) -> str:
+    """Append an absolute date phrase so the recall path's temporal arm fires.
+
+    The query analyzer (dateparser) extracts a 1-day window from a phrase like
+    "on January 15, 2025". When the bank's memories all cluster in that window
+    (see ``generate --event-date``), the temporal entry-point query's date filter
+    matches (near-)all rows — the exact regime that degrades to a disk-spilling
+    sort in production (see PR #1958).
+    """
+    from datetime import datetime
+
+    parsed = datetime.strptime(temporal_date, "%Y-%m-%d")
+    # "%B %d, %Y" → e.g. "January 15, 2025" (strip a leading zero from the day).
+    phrase = parsed.strftime("%B %d, %Y").replace(" 0", " ")
+    return f"{query} on {phrase}"
+
+
 async def cmd_benchmark(
-    bank_id: str, query: str, iterations: int, concurrency: int, reranker: str, fact_types: list[str] | None = None
+    bank_id: str,
+    query: str,
+    iterations: int,
+    concurrency: int,
+    reranker: str,
+    fact_types: list[str] | None = None,
+    api_url: str | None = None,
+    temporal_date: str | None = None,
 ) -> None:
     """Run recall in parallel and report p50/p95/p99 timings with per-step breakdown."""
-    from hindsight_api.models import RequestContext
 
+    effective_query = _augment_query_with_temporal(query, temporal_date) if temporal_date else query
+
+    mode = f"HTTP ({api_url})" if api_url else "in-process"
     console.print(f"\n[bold cyan]Benchmark[/bold cyan] bank=[bold]{bank_id}[/bold]")
-    console.print(f"  Query       : {query}")
+    console.print(f"  Mode        : {mode}")
+    console.print(f"  Query       : {effective_query}")
+    if temporal_date:
+        console.print(f"  Temporal    : ENABLED — forcing temporal arm with a 1-day window on {temporal_date}")
     console.print(f"  Iterations  : {iterations}  (total recall calls)")
     console.print(f"  Concurrency : {concurrency}")
     console.print(f"  Reranker    : {reranker}")
     console.print(f"  Fact types  : {', '.join(fact_types) if fact_types else 'all'}\n")
 
-    engine = _build_engine()
-    await engine.initialize()
+    query = effective_query
 
-    if reranker == "rrf":
-        engine._cross_encoder_reranker = _RRFReranker()
-
-    request_context = RequestContext()
     durations: list[float] = []
     all_phase_timings: dict[str, list[float]] = {}
 
-    async def recall_one() -> float:
-        from hindsight_api.engine.memory_engine import Budget
+    engine = None
+    if api_url:
+        # HTTP mode: verify server is reachable
+        import httpx
 
-        t0 = time.perf_counter()
-        result = await engine.recall_async(
-            bank_id=bank_id,
-            query=query,
-            budget=Budget.HIGH,
-            max_tokens=4096,
-            enable_trace=True,
-            include_chunks=True,
-            include_entities=True,
-            include_source_facts=True,
-            fact_type=fact_types,
-            request_context=request_context,
-            _quiet=True,
-        )
-        elapsed = time.perf_counter() - t0
-        if result.trace:
-            summary = result.trace.get("summary", {})
+        console.print(f"  Checking API server at {api_url}…")
+        try:
+            async with httpx.AsyncClient() as client:
+                resp = await client.get(f"{api_url}/health", timeout=5.0)
+                resp.raise_for_status()
+            console.print("  [green]API server is healthy.[/green]\n")
+        except Exception as e:
+            console.print(f"  [red]Cannot reach API server: {e}[/red]")
+            return
+
+        async def recall_one() -> float:
+            elapsed, result = await recall_via_http(api_url, bank_id, query, fact_types=fact_types)
+            trace = result.get("trace", {})
+            summary = trace.get("summary", {})
             for pm in summary.get("phase_metrics", []):
                 name = pm["phase_name"]
                 dur = pm["duration_seconds"]
                 all_phase_timings.setdefault(name, []).append(dur)
-        return elapsed
+            return elapsed
+    else:
+        # In-process mode
+        from hindsight_api.models import RequestContext
+
+        engine = _build_engine()
+        await engine.initialize()
+
+        if reranker == "rrf":
+            engine._cross_encoder_reranker = _RRFReranker()
+
+        request_context = RequestContext()
+
+        async def recall_one() -> float:
+            from hindsight_api.engine.memory_engine import Budget
+
+            t0 = time.perf_counter()
+            result = await engine.recall_async(
+                bank_id=bank_id,
+                query=query,
+                budget=Budget.HIGH,
+                max_tokens=4096,
+                enable_trace=True,
+                include_chunks=True,
+                include_entities=True,
+                include_source_facts=True,
+                fact_type=fact_types,
+                request_context=request_context,
+                _quiet=True,
+            )
+            elapsed = time.perf_counter() - t0
+            if result.trace:
+                summary = result.trace.get("summary", {})
+                for pm in summary.get("phase_metrics", []):
+                    name = pm["phase_name"]
+                    dur = pm["duration_seconds"]
+                    all_phase_timings.setdefault(name, []).append(dur)
+            return elapsed
 
     # Run in parallel batches of `concurrency` until `iterations` total calls are done
     remaining = iterations
@@ -870,8 +1016,9 @@ async def cmd_benchmark(
             remaining -= batch_size
             progress.advance(task, batch_size)
 
-    pool = await engine._get_pool()
-    await pool.close()
+    if engine is not None:
+        pool = await engine._get_pool()
+        await pool.close()
 
     # Compute percentiles
     sorted_d = sorted(durations)
@@ -1007,6 +1154,14 @@ def main() -> None:
         default=False,
         help="After retain, insert one synthetic observation per fact (same text, same embedding)",
     )
+    gen.add_argument(
+        "--event-date",
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="Stamp every memory with this event_date so all memories share one narrow time "
+        "range (dense temporal zone). Pair with `benchmark --temporal-date` to reproduce the "
+        "slow temporal recall from PR #1958.",
+    )
 
     # benchmark
     bm = sub.add_parser("benchmark", help="Run recall and report latency")
@@ -1028,6 +1183,22 @@ def main() -> None:
         metavar="TYPE",
         help="Fact types to include in recall (default: all). E.g. --fact-types observation",
     )
+    bm.add_argument(
+        "--api-url",
+        default=None,
+        metavar="URL",
+        help="HTTP mode: send recall requests to this Hindsight API URL (e.g., http://localhost:8080). "
+        "If omitted, uses in-process MemoryEngine.",
+    )
+    bm.add_argument(
+        "--temporal-date",
+        default=None,
+        metavar="YYYY-MM-DD",
+        help="Force the temporal retrieval arm by appending a 1-day window on this date to the query "
+        "(e.g. 'database migration on January 15, 2025'). Use the same date passed to "
+        "`generate --event-date` so the date filter matches (near-)all rows — the regime that "
+        "causes the 30s+ temporal recall in PR #1958.",
+    )
 
     # stats
     st = sub.add_parser("stats", help="Print memory/entity/link counts for banks")
@@ -1041,11 +1212,26 @@ def main() -> None:
 
     if args.cmd == "generate":
         asyncio.run(
-            cmd_generate(args.bank_id, args.scale, workers=args.workers, with_observations=args.with_observations)
+            cmd_generate(
+                args.bank_id,
+                args.scale,
+                workers=args.workers,
+                with_observations=args.with_observations,
+                event_date=args.event_date,
+            )
         )
     elif args.cmd == "benchmark":
         asyncio.run(
-            cmd_benchmark(args.bank_id, args.query, args.iterations, args.concurrency, args.reranker, args.fact_types)
+            cmd_benchmark(
+                args.bank_id,
+                args.query,
+                args.iterations,
+                args.concurrency,
+                args.reranker,
+                args.fact_types,
+                api_url=args.api_url,
+                temporal_date=args.temporal_date,
+            )
         )
     elif args.cmd == "stats":
         asyncio.run(cmd_stats(args.bank_ids))

@@ -42,11 +42,27 @@ const DEFAULT_CONFIG = {
 };
 
 function buildHarness(config: Record<string, unknown> = DEFAULT_CONFIG) {
-  return createTestHarness({ manifest, config, capabilities: manifest.capabilities });
+  return createTestHarness({
+    manifest,
+    config,
+    capabilities: [...manifest.capabilities, "issues.create", "issue.comments.create"],
+  });
 }
 
 async function setupPlugin(harness: ReturnType<typeof buildHarness>) {
   await plugin.definition.setup(harness.ctx);
+}
+
+async function seedIssue(
+  harness: ReturnType<typeof buildHarness>,
+  opts: { companyId: string; title: string; description?: string; assigneeAgentId?: string }
+) {
+  return harness.ctx.issues.create({
+    companyId: opts.companyId,
+    title: opts.title,
+    description: opts.description,
+    assigneeAgentId: opts.assigneeAgentId,
+  });
 }
 
 // ---------------------------------------------------------------------------
@@ -77,6 +93,101 @@ describe("bank ID derivation", () => {
       deriveBankId({ companyId: "co-1", agentId: "ag-1" }, { bankGranularity: ["agent"] })
     ).toBe("paperclip::ag-1");
   });
+
+  it("company + agent + user", async () => {
+    const { deriveBankId } = await import("../src/bank.js");
+    expect(
+      deriveBankId(
+        { companyId: "co-1", agentId: "ag-1", userId: "alice@acme.com" },
+        { bankGranularity: ["company", "agent", "user"] }
+      )
+    ).toBe("paperclip::co-1::ag-1::user::alice@acme.com");
+  });
+
+  it("user granularity without userId falls back to company+agent", async () => {
+    const { deriveBankId } = await import("../src/bank.js");
+    expect(
+      deriveBankId(
+        { companyId: "co-1", agentId: "ag-1" },
+        { bankGranularity: ["company", "agent", "user"] }
+      )
+    ).toBe("paperclip::co-1::ag-1");
+  });
+
+  it("static bankId overrides derivation when dynamicBankId is not true", async () => {
+    const { deriveBankId } = await import("../src/bank.js");
+    expect(
+      deriveBankId(
+        { companyId: "co-1", agentId: "ag-1" },
+        { bankId: "spool-farm", bankGranularity: ["company", "agent"] }
+      )
+    ).toBe("spool-farm");
+  });
+
+  it("static bankId is trimmed", async () => {
+    const { deriveBankId } = await import("../src/bank.js");
+    expect(
+      deriveBankId({ companyId: "co-1", agentId: "ag-1" }, { bankId: "  shared-bank  " })
+    ).toBe("shared-bank");
+  });
+
+  it("empty/whitespace bankId falls through to dynamic derivation", async () => {
+    const { deriveBankId } = await import("../src/bank.js");
+    expect(
+      deriveBankId(
+        { companyId: "co-1", agentId: "ag-1" },
+        { bankId: "   ", bankGranularity: ["company", "agent"] }
+      )
+    ).toBe("paperclip::co-1::ag-1");
+  });
+
+  it("dynamicBankId=true ignores static bankId", async () => {
+    const { deriveBankId } = await import("../src/bank.js");
+    expect(
+      deriveBankId(
+        { companyId: "co-1", agentId: "ag-1" },
+        { bankId: "spool-farm", dynamicBankId: true, bankGranularity: ["company", "agent"] }
+      )
+    ).toBe("paperclip::co-1::ag-1");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// extractUserFromIssue
+// ---------------------------------------------------------------------------
+
+describe("extractUserFromIssue", () => {
+  it("extracts email from originId", async () => {
+    const { extractUserFromIssue } = await import("../src/bank.js");
+    expect(extractUserFromIssue({ originId: "slack::alice@acme.com" })).toBe("alice@acme.com");
+  });
+
+  it("prefers creatorEmail over originId", async () => {
+    const { extractUserFromIssue } = await import("../src/bank.js");
+    expect(
+      extractUserFromIssue({
+        creatorEmail: "bob@acme.com",
+        originId: "slack::alice@acme.com",
+      })
+    ).toBe("bob@acme.com");
+  });
+
+  it("returns undefined when no email found", async () => {
+    const { extractUserFromIssue } = await import("../src/bank.js");
+    expect(extractUserFromIssue({ originId: "slack::channel-123" })).toBeUndefined();
+  });
+
+  it("returns undefined when issue has no originId or creatorEmail", async () => {
+    const { extractUserFromIssue } = await import("../src/bank.js");
+    expect(extractUserFromIssue({})).toBeUndefined();
+  });
+
+  it("handles multi-segment originId", async () => {
+    const { extractUserFromIssue } = await import("../src/bank.js");
+    expect(extractUserFromIssue({ originId: "zendesk::org-42::ticket-7::user@corp.io" })).toBe(
+      "user@corp.io"
+    );
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -97,24 +208,28 @@ describe("agent.run.started", () => {
     vi.unstubAllGlobals();
   });
 
-  it("calls recall and caches memories in plugin state", async () => {
+  it("fetches the issue, calls recall, and caches memories in plugin state", async () => {
     const harness = buildHarness();
     await setupPlugin(harness);
+    const issue = await seedIssue(harness, {
+      companyId: "co-1",
+      title: "Refactor auth module",
+      description: "Migrate to JWT",
+    });
 
     await harness.emit(
       "agent.run.started",
-      {
-        agentId: "ag-1",
-        runId: "run-1",
-        issueTitle: "Refactor auth module",
-        issueDescription: "Migrate to JWT",
-      },
+      { agentId: "ag-1", runId: "run-1", issueId: issue.id },
       { companyId: "co-1" }
     );
 
     const recallCall = fetchMock.mock.calls.find(([url]: [string]) => url.includes("recall"));
     expect(recallCall).toBeDefined();
     expect(recallCall?.[0]).toContain("paperclip%3A%3Aco-1%3A%3Aag-1");
+
+    const recallBody = JSON.parse(recallCall?.[1]?.body as string) as { query: string };
+    expect(recallBody.query).toContain("Refactor auth module");
+    expect(recallBody.query).toContain("Migrate to JWT");
 
     const state = harness.getState({
       scopeKind: "run",
@@ -124,13 +239,88 @@ describe("agent.run.started", () => {
     expect(state).toContain("TypeScript");
   });
 
-  it("skips recall when no issue context provided", async () => {
+  it("uses user-scoped bank ID when bankGranularity includes 'user'", async () => {
+    const harness = buildHarness({
+      ...DEFAULT_CONFIG,
+      bankGranularity: ["company", "agent", "user"],
+    });
+    await setupPlugin(harness);
+    const issue = await seedIssue(harness, {
+      companyId: "co-1",
+      title: "Fix user-specific bug",
+      description: "Details here",
+    });
+    // Simulate originId with user email (set via harness internals)
+    (issue as Record<string, unknown>).originId = "slack::alice@acme.com";
+
+    await harness.emit(
+      "agent.run.started",
+      { agentId: "ag-1", runId: "run-user-1", issueId: issue.id },
+      { companyId: "co-1" }
+    );
+
+    const recallCall = fetchMock.mock.calls.find(([url]: [string]) => url.includes("recall"));
+    expect(recallCall).toBeDefined();
+    // Bank ID should include user segment
+    expect(recallCall?.[0]).toContain(
+      encodeURIComponent("paperclip::co-1::ag-1::user::alice@acme.com")
+    );
+
+    // Verify userId was cached in state for tool calls
+    const cachedUserId = harness.getState({
+      scopeKind: "run",
+      scopeId: "run-user-1",
+      stateKey: "user-id",
+    });
+    expect(cachedUserId).toBe("alice@acme.com");
+  });
+
+  it("routes recall to static bankId when dynamicBankId is not true", async () => {
+    const harness = buildHarness({
+      ...DEFAULT_CONFIG,
+      bankId: "spool-farm",
+      dynamicBankId: false,
+    });
+    await setupPlugin(harness);
+    const issue = await seedIssue(harness, {
+      companyId: "co-1",
+      title: "Shared project context",
+    });
+
+    await harness.emit(
+      "agent.run.started",
+      { agentId: "ag-1", runId: "run-static-1", issueId: issue.id },
+      { companyId: "co-1" }
+    );
+
+    const recallCall = fetchMock.mock.calls.find(([url]: [string]) => url.includes("recall"));
+    expect(recallCall).toBeDefined();
+    expect(recallCall?.[0]).toContain(encodeURIComponent("spool-farm"));
+    // Should NOT contain the dynamic derivation prefix
+    expect(recallCall?.[0]).not.toContain(encodeURIComponent("paperclip::"));
+  });
+
+  it("skips recall when no issueId is provided", async () => {
     const harness = buildHarness();
     await setupPlugin(harness);
 
     await harness.emit(
       "agent.run.started",
       { agentId: "ag-1", runId: "run-2" },
+      { companyId: "co-1" }
+    );
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("skips recall when the issue has no title or description", async () => {
+    const harness = buildHarness();
+    await setupPlugin(harness);
+    const issue = await seedIssue(harness, { companyId: "co-1", title: "" });
+
+    await harness.emit(
+      "agent.run.started",
+      { agentId: "ag-1", runId: "run-2b", issueId: issue.id },
       { companyId: "co-1" }
     );
 
@@ -144,11 +334,12 @@ describe("agent.run.started", () => {
     );
     const harness = buildHarness();
     await setupPlugin(harness);
+    const issue = await seedIssue(harness, { companyId: "co-1", title: "Fix bug" });
 
     await expect(
       harness.emit(
         "agent.run.started",
-        { agentId: "ag-1", runId: "run-3", issueTitle: "Fix bug" },
+        { agentId: "ag-1", runId: "run-3", issueId: issue.id },
         { companyId: "co-1" }
       )
     ).resolves.not.toThrow();
@@ -156,10 +347,10 @@ describe("agent.run.started", () => {
 });
 
 // ---------------------------------------------------------------------------
-// agent.run.finished — auto-retain
+// issue.comment.created — auto-retain
 // ---------------------------------------------------------------------------
 
-describe("agent.run.finished", () => {
+describe("issue.comment.created", () => {
   let fetchMock: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
@@ -171,38 +362,46 @@ describe("agent.run.finished", () => {
     vi.unstubAllGlobals();
   });
 
-  it("retains run output with runId as document ID", async () => {
+  it("retains the full comment body with the commentId as document ID", async () => {
     const harness = buildHarness();
     await setupPlugin(harness);
+    const issue = await seedIssue(harness, {
+      companyId: "co-1",
+      title: "Refactor auth",
+      assigneeAgentId: "ag-1",
+    });
+    const comment = await harness.ctx.issues.createComment(
+      issue.id,
+      "Refactored auth. Migrated to JWT with 24h expiry.",
+      "co-1",
+      { authorAgentId: "ag-1" }
+    );
 
     await harness.emit(
-      "agent.run.finished",
-      {
-        agentId: "ag-1",
-        runId: "run-1",
-        output: "Refactored auth. Migrated to JWT with 24h expiry.",
-      },
-      { companyId: "co-1" }
+      "issue.comment.created",
+      { commentId: comment.id, agentId: "ag-1", runId: "run-1" },
+      { companyId: "co-1", entityId: issue.id }
     );
 
     const retainCall = fetchMock.mock.calls.find(([url]: [string]) => /memories$/.test(url));
     expect(retainCall).toBeDefined();
-
     const body = JSON.parse(retainCall?.[1]?.body as string) as {
       items: Array<{ content: string; document_id?: string }>;
     };
     expect(body.items[0]?.content).toContain("JWT");
-    expect(body.items[0]?.document_id).toBe("run-1");
+    expect(body.items[0]?.document_id).toBe(comment.id);
   });
 
-  it("skips retain when output is empty", async () => {
+  it("skips retain when comment has no agent author and issue has no assignee", async () => {
     const harness = buildHarness();
     await setupPlugin(harness);
+    const issue = await seedIssue(harness, { companyId: "co-1", title: "x" });
+    const comment = await harness.ctx.issues.createComment(issue.id, "User message", "co-1");
 
     await harness.emit(
-      "agent.run.finished",
-      { agentId: "ag-1", runId: "run-2", output: "" },
-      { companyId: "co-1" }
+      "issue.comment.created",
+      { commentId: comment.id, agentId: null },
+      { companyId: "co-1", entityId: issue.id }
     );
 
     expect(fetchMock).not.toHaveBeenCalled();
@@ -211,14 +410,57 @@ describe("agent.run.finished", () => {
   it("skips retain when autoRetain is false", async () => {
     const harness = buildHarness({ ...DEFAULT_CONFIG, autoRetain: false });
     await setupPlugin(harness);
+    const issue = await seedIssue(harness, {
+      companyId: "co-1",
+      title: "x",
+      assigneeAgentId: "ag-1",
+    });
+    const comment = await harness.ctx.issues.createComment(issue.id, "Some output", "co-1", {
+      authorAgentId: "ag-1",
+    });
 
     await harness.emit(
-      "agent.run.finished",
-      { agentId: "ag-1", runId: "run-3", output: "Some output" },
-      { companyId: "co-1" }
+      "issue.comment.created",
+      { commentId: comment.id, agentId: "ag-1" },
+      { companyId: "co-1", entityId: issue.id }
     );
 
     expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("skips retain when commentId is missing", async () => {
+    const harness = buildHarness();
+    await setupPlugin(harness);
+    const issue = await seedIssue(harness, { companyId: "co-1", title: "x" });
+
+    await harness.emit("issue.comment.created", {}, { companyId: "co-1", entityId: issue.id });
+
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("falls back to the issue assignee for bank attribution when comment has no agent author", async () => {
+    const harness = buildHarness();
+    await setupPlugin(harness);
+    const issue = await seedIssue(harness, {
+      companyId: "co-1",
+      title: "x",
+      assigneeAgentId: "ag-assignee",
+    });
+    const comment = await harness.ctx.issues.createComment(
+      issue.id,
+      "User says: please do X",
+      "co-1"
+    );
+
+    await harness.emit(
+      "issue.comment.created",
+      { commentId: comment.id, agentId: null },
+      { companyId: "co-1", entityId: issue.id }
+    );
+
+    const retainCall = fetchMock.mock.calls.find(([url]: [string]) => /memories$/.test(url));
+    expect(retainCall).toBeDefined();
+    expect(retainCall?.[0]).toContain("paperclip%3A%3Aco-1%3A%3Aag-assignee");
   });
 });
 
@@ -232,25 +474,23 @@ describe("hindsight_recall tool", () => {
   });
 
   it("returns cached memories from run start without additional API call", async () => {
-    vi.stubGlobal(
-      "fetch",
-      vi.fn(async () => new Response("{}", { status: 200 }))
-    );
     const harness = buildHarness();
     await setupPlugin(harness);
+    const issue = await seedIssue(harness, {
+      companyId: "co-1",
+      title: "Update UI",
+    });
 
-    // Emit agent.run.started so recall fires and caches state
     vi.stubGlobal(
       "fetch",
       mockFetch([{ url: /recall/, body: { results: [{ text: "User prefers dark mode" }] } }])
     );
     await harness.emit(
       "agent.run.started",
-      { agentId: "ag-1", runId: "run-1", issueTitle: "Update UI" },
+      { agentId: "ag-1", runId: "run-1", issueId: issue.id },
       { companyId: "co-1" }
     );
 
-    // Now recall tool should return cached state, not hit the API again
     const callsBefore = (vi.mocked(fetch) as ReturnType<typeof vi.fn>).mock.calls.length;
     const result = await harness.executeTool(
       "hindsight_recall",

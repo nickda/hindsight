@@ -14,13 +14,24 @@ export interface MoltbotPluginAPI {
     event: string,
     handler: (event: any, ctx?: any) => void | Promise<void | PluginPromptHookResult>
   ): void;
+  // Register a tool or tool factory for agents
+  registerTool?(
+    factory: (ctx: PluginToolContext) => any | any[] | null | undefined,
+    opts?: { name?: string; names?: string[]; optional?: boolean }
+  ): void;
   // OpenClaw framework logger — handles coloring/formatting consistently across plugins
   logger: {
     info(msg: string): void;
     warn(msg: string): void;
     error(msg: string): void;
   };
-  // Add more as needed
+}
+
+export interface PluginToolContext {
+  config?: MoltbotConfig;
+  agentId?: string;
+  sessionKey?: string;
+  workspaceDir?: string;
 }
 
 export interface MoltbotConfig {
@@ -53,7 +64,22 @@ export interface PluginHookAgentContext {
 }
 
 export interface PluginConfig {
+  /**
+   * Mission for the Reflect operation. Stamped onto the bank's `reflect_mission`
+   * field via createBank() on first use. Has no effect on retain or recall.
+   * Leave unset (or empty) to manage missions out-of-band via the API.
+   */
   bankMission?: string;
+  /**
+   * Mission for the Retain operation. Steers what gets extracted as facts.
+   * Stamped onto the bank's `retain_mission` field on first use.
+   */
+  retainMission?: string;
+  /**
+   * Mission for observation consolidation. Stamped onto the bank's
+   * `observations_mission` field on first use.
+   */
+  observationsMission?: string;
   embedPort?: number;
   daemonIdleTimeout?: number; // Seconds before daemon shuts down (0 = never)
   embedVersion?: string; // hindsight-embed version (default: "latest")
@@ -70,6 +96,7 @@ export interface PluginConfig {
   bankIdPrefix?: string; // Prefix for bank IDs (e.g. 'prod' -> 'prod-slack-C123')
   retainTags?: string[]; // Tags applied to all retained documents after trimming and deduplication; auto-retain merges these with inline per-message retain-tag directives (e.g. ['source_system:openclaw', 'agent:agentname'])
   retainSource?: string; // Source written into retained document metadata (default: 'openclaw')
+  retainContext?: string; // Interpretation guidance sent via the retain API context field. Defaults to built-in OpenClaw transcript/routing metadata guidance.
   excludeProviders?: string[]; // Message providers to exclude from recall/retain (e.g. ['telegram', 'discord'])
   autoRecall?: boolean; // Auto-recall memories on every prompt (default: true). Set to false when agent has its own recall tool.
   dynamicBankGranularity?: Array<"agent" | "provider" | "channel" | "user">; // Fields for bank ID derivation. Default: ['agent', 'channel', 'user']
@@ -79,9 +106,8 @@ export interface PluginConfig {
   retainToolCalls?: boolean; // When true (default) and retainFormat='json', each message's content is an Anthropic-shaped array of typed blocks (text, tool_use, tool_result) including the agent's tool calls and their results. When false, content is a flat string with only text.
   recallBudget?: "low" | "mid" | "high"; // Recall effort. Default: 'mid'
   recallMaxTokens?: number; // Max tokens for recall response. Default: 1024
-  recallTypes?: Array<"world" | "experience" | "observation">; // Memory types to recall. Default: ['world', 'experience']
+  recallTypes?: Array<"world" | "experience" | "observation">; // Memory types to recall. Default: ['observation'] — surfaces only the consolidated, deduplicated view (raw world/experience facts can drive the same answer multiple times when many memories say the same thing).
   recallRoles?: Array<"user" | "assistant" | "system" | "tool">; // Roles to include when composing contextual recall query. Default: ['user', 'assistant']
-  retainDocumentScope?: "session" | "turn"; // Granularity of the retained document_id. 'session' (default) groups all retains under a single document per OpenClaw session (`openclaw:{sessionKey}`). 'turn' produces a new document per retain (`openclaw:{sessionKey}:turn:NNNNNN` / `:window:NNNNNN`).
   retainEveryNTurns?: number; // Retain every Nth turn (1 = every turn, default: 1). Values > 1 enable chunked retention.
   retainOverlapTurns?: number; // Extra prior turns included when chunked retention fires (default: 0). Window = retainEveryNTurns + retainOverlapTurns.
   recallTopK?: number; // Max number of memories to inject. Default: unlimited
@@ -99,6 +125,13 @@ export interface PluginConfig {
   retainQueuePath?: string; // Path to JSONL file for buffering failed retains. Default: ~/.openclaw/data/hindsight-retain-queue.jsonl
   retainQueueMaxAgeMs?: number; // Max age in ms for queued items. -1 = keep forever (default: -1)
   retainQueueFlushIntervalMs?: number; // How often to attempt flushing the queue in ms. Default: 60000 (1 min)
+  enableKnowledgeTools?: boolean; // Register agent_knowledge_* tools. Default: false. Set to true by the self-driving-agents CLI.
+  /**
+   * Emit per-hook latency lines (`before_prompt_build` recall RPC time,
+   * `agent_end` retain RPC time, total hook time) at info level so users can
+   * diagnose latency without patching the dist. Default: false.
+   */
+  debugPerfTiming?: boolean;
 }
 
 export interface ServiceConfig {
@@ -131,6 +164,7 @@ export type {
 export interface RetainRequest {
   content: string;
   documentId?: string;
+  context?: string;
   metadata?: Record<string, unknown>;
   tags?: string[];
   /**

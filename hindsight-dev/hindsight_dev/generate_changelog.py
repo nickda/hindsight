@@ -28,26 +28,64 @@ REPO_PATH = Path(__file__).parent.parent.parent
 CHANGELOG_PATH = REPO_PATH / "hindsight-docs" / "src" / "pages" / "changelog" / "index.md"
 INTEGRATION_CHANGELOG_DIR = REPO_PATH / "hindsight-docs" / "src" / "pages" / "changelog" / "integrations"
 
-VALID_INTEGRATIONS = [
-    "litellm",
-    "pydantic-ai",
-    "crewai",
-    "ag2",
-    "ai-sdk",
-    "chat",
-    "openclaw",
-    "langgraph",
-    "nemoclaw",
-    "strands",
-    "claude-code",
-    "llamaindex",
-    "codex",
-    "autogen",
-    "paperclip",
-    "opencode",
-    "cloudflare-oauth-proxy",
-    "openai-agents",
-]
+
+@dataclass(frozen=True)
+class IntegrationMeta:
+    package_name: str
+    display_name: str | None = None  # falls back to slug
+
+
+# Single source of truth for integrations. Adding a new integration here is
+# enough to make this script accept it — no parallel lists to keep in sync.
+INTEGRATIONS: dict[str, IntegrationMeta] = {
+    "litellm": IntegrationMeta("hindsight-litellm", "LiteLLM"),
+    "pydantic-ai": IntegrationMeta("hindsight-pydantic-ai", "Pydantic AI"),
+    "crewai": IntegrationMeta("hindsight-crewai", "CrewAI"),
+    "agent-framework": IntegrationMeta("hindsight-agent-framework", "Microsoft Agent Framework"),
+    "ag2": IntegrationMeta("hindsight-ag2"),
+    "ai-sdk": IntegrationMeta("@vectorize-io/hindsight-ai-sdk", "AI SDK"),
+    "chat": IntegrationMeta("@vectorize-io/hindsight-chat", "Chat SDK"),
+    "openclaw": IntegrationMeta("@vectorize-io/hindsight-openclaw", "OpenClaw"),
+    "langgraph": IntegrationMeta("hindsight-langgraph", "LangGraph"),
+    "nemoclaw": IntegrationMeta("@vectorize-io/hindsight-nemoclaw", "NemoClaw"),
+    "strands": IntegrationMeta("hindsight-strands", "Strands"),
+    "claude-code": IntegrationMeta("hindsight-memory", "Claude Code"),
+    "claude-agent-sdk": IntegrationMeta("hindsight-claude-agent-sdk", "Claude Agent SDK"),
+    "llamaindex": IntegrationMeta("hindsight-llamaindex", "LlamaIndex"),
+    "codex": IntegrationMeta("hindsight-codex", "Codex"),
+    "github-copilot": IntegrationMeta("hindsight-copilot", "GitHub Copilot"),
+    "cline": IntegrationMeta("hindsight-cline", "Cline"),
+    "cursor-cli": IntegrationMeta("hindsight-cursor-cli", "Cursor CLI"),
+    "cursor": IntegrationMeta("hindsight-cursor", "Cursor"),
+    "autogen": IntegrationMeta("hindsight-autogen", "AutoGen"),
+    "aider": IntegrationMeta("hindsight-aider", "Aider"),
+    "paperclip": IntegrationMeta("@vectorize-io/hindsight-paperclip", "Paperclip"),
+    "opencode": IntegrationMeta("@vectorize-io/opencode-hindsight", "OpenCode"),
+    "eve": IntegrationMeta("@vectorize-io/hindsight-eve", "Eve"),
+    "cloudflare-oauth-proxy": IntegrationMeta("hindsight-cloudflare-oauth-proxy"),
+    "openai-agents": IntegrationMeta("hindsight-openai-agents"),
+    "pipecat": IntegrationMeta("hindsight-pipecat", "Pipecat"),
+    "agentcore": IntegrationMeta("hindsight-agentcore", "Bedrock AgentCore"),
+    "smolagents": IntegrationMeta("hindsight-smolagents", "SmolAgents"),
+    "n8n": IntegrationMeta("@vectorize-io/n8n-nodes-hindsight", "n8n"),
+    "dify": IntegrationMeta("hindsight-dify", "Dify"),
+    "vapi": IntegrationMeta("hindsight-vapi", "Vapi"),
+    "gemini-spark": IntegrationMeta("hindsight-gemini-spark", "Gemini Spark"),
+    "flowise": IntegrationMeta("@vectorize-io/flowise-nodes-hindsight", "Flowise"),
+    "google-adk": IntegrationMeta("hindsight-google-adk", "Google ADK"),
+    "superagent": IntegrationMeta("hindsight-superagent", "Superagent"),
+    "obsidian": IntegrationMeta("@vectorize-io/hindsight-obsidian", "Obsidian"),
+    "haystack": IntegrationMeta("hindsight-haystack", "Haystack"),
+    "roo-code": IntegrationMeta("hindsight-roo-code", "Roo Code"),
+    "omo": IntegrationMeta("hindsight-omo", "OMO"),
+    "composio": IntegrationMeta("hindsight-composio", "Composio"),
+    "continue": IntegrationMeta("hindsight-continue", "Continue"),
+    "zed": IntegrationMeta("hindsight-zed", "Zed"),
+    "openhands": IntegrationMeta("hindsight-openhands", "OpenHands"),
+    "devin-desktop": IntegrationMeta("hindsight-devin-desktop", "Devin Desktop"),
+}
+
+VALID_INTEGRATIONS = list(INTEGRATIONS.keys())
 
 
 class ChangelogEntry(BaseModel):
@@ -259,6 +297,15 @@ def get_commit_authors(commits: list[Commit]) -> dict[str, str]:
     return authors
 
 
+def _escape_mdx_text(text: str) -> str:
+    """Escape curly braces in prose so MDX v3 doesn't parse them as JSX expressions.
+
+    LLM summaries sometimes mention template variables like `{user_id}` verbatim;
+    unescaped, they make docusaurus SSG fail with `ReferenceError: user_id is not defined`.
+    """
+    return text.replace("{", "\\{").replace("}", "\\}")
+
+
 def _render_entry_meta(commit_id: str, commit_url: str, login: str | None) -> str:
     """Render inline metadata: · @author · commit-hash (GitHub-release style)."""
     sep = '<span style={{color: "var(--ifm-color-emphasis-500)", margin: "0 0.3em"}}>·</span>'
@@ -370,7 +417,7 @@ def build_changelog_markdown(
                 commit_url = f"{GITHUB_COMMIT_URL}/{entry.commit_id}"
                 login = _lookup_author(entry.commit_id, authors) if authors else None
                 meta = _render_entry_meta(entry.commit_id, commit_url, login)
-                lines.append(f"- {entry.summary}{meta}")
+                lines.append(f"- {_escape_mdx_text(entry.summary)}{meta}")
             lines.append("")
 
     if not has_entries:
@@ -602,27 +649,7 @@ For the source code, see [`hindsight-integrations/{integration}`](https://github
 
 
 def _get_package_name(integration: str) -> str:
-    packages = {
-        "litellm": "hindsight-litellm",
-        "pydantic-ai": "hindsight-pydantic-ai",
-        "crewai": "hindsight-crewai",
-        "ag2": "hindsight-ag2",
-        "ai-sdk": "@vectorize-io/hindsight-ai-sdk",
-        "chat": "@vectorize-io/hindsight-chat",
-        "openclaw": "@vectorize-io/hindsight-openclaw",
-        "langgraph": "hindsight-langgraph",
-        "nemoclaw": "@vectorize-io/hindsight-nemoclaw",
-        "strands": "hindsight-strands",
-        "claude-code": "hindsight-memory",
-        "llamaindex": "hindsight-llamaindex",
-        "codex": "hindsight-codex",
-        "autogen": "hindsight-autogen",
-        "paperclip": "@vectorize-io/hindsight-paperclip",
-        "opencode": "@vectorize-io/opencode-hindsight",
-        "cloudflare-oauth-proxy": "hindsight-cloudflare-oauth-proxy",
-        "openai-agents": "hindsight-openai-agents",
-    }
-    return packages[integration]
+    return INTEGRATIONS[integration].package_name
 
 
 def _package_url(integration: str, package_name: str) -> str:
@@ -634,24 +661,7 @@ def _package_url(integration: str, package_name: str) -> str:
 
 
 def _integration_display_name(integration: str) -> str:
-    names = {
-        "litellm": "LiteLLM",
-        "pydantic-ai": "Pydantic AI",
-        "crewai": "CrewAI",
-        "ai-sdk": "AI SDK",
-        "chat": "Chat SDK",
-        "openclaw": "OpenClaw",
-        "langgraph": "LangGraph",
-        "nemoclaw": "NemoClaw",
-        "strands": "Strands",
-        "claude-code": "Claude Code",
-        "llamaindex": "LlamaIndex",
-        "codex": "Codex",
-        "autogen": "AutoGen",
-        "paperclip": "Paperclip",
-        "opencode": "OpenCode",
-    }
-    return names.get(integration, integration)
+    return INTEGRATIONS[integration].display_name or integration
 
 
 def main():

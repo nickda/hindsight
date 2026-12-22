@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
+import { localizeApiErrorPayload } from "@/lib/i18n/api-errors";
 import { dataplaneBankUrl, getDataplaneHeaders } from "@/lib/hindsight-client";
 
 export async function GET(
@@ -8,15 +9,22 @@ export async function GET(
   try {
     const { agentId } = await params;
     const period = request.nextUrl.searchParams.get("period") || "7d";
+    const timeField = request.nextUrl.searchParams.get("time_field") || "created_at";
     const url = dataplaneBankUrl(
       agentId,
-      `/stats/memories-timeseries?period=${encodeURIComponent(period)}`
+      `/stats/memories-timeseries?period=${encodeURIComponent(period)}&time_field=${encodeURIComponent(timeField)}`
     );
     const upstream = await fetch(url, { headers: getDataplaneHeaders() });
     const body = await upstream.json();
     return NextResponse.json(body, { status: upstream.status });
   } catch (error) {
     console.error("Error fetching memories timeseries:", error);
-    return NextResponse.json({ error: "Failed to fetch memories timeseries" }, { status: 500 });
+    return NextResponse.json(
+      localizeApiErrorPayload(request, {
+        error: "Failed to fetch memories timeseries",
+        errorKey: "api.errors.stats.memoriesTimeseries",
+      }),
+      { status: 500 }
+    );
   }
 }

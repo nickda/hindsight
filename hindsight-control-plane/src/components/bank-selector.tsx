@@ -3,9 +3,12 @@
 import * as React from "react";
 import { Suspense } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
+import { useTranslations } from "next-intl";
 import { useBank } from "@/lib/bank-context";
 import { bankRoute } from "@/lib/bank-url";
+import { withBasePath } from "@/lib/base-path";
 import { client } from "@/lib/api";
+import { LanguageSwitcher } from "@/components/language-switcher";
 import { Button } from "@/components/ui/button";
 import {
   Command,
@@ -37,8 +40,12 @@ import {
   Lock,
   ChevronDown,
   ChevronRight,
+  LogOut,
+  Copy,
 } from "lucide-react";
+import { toast } from "sonner";
 import { useTheme } from "@/lib/theme-context";
+import { useFeatures } from "@/lib/features-context";
 import Image from "next/image";
 import { Textarea } from "@/components/ui/textarea";
 import { Checkbox } from "@/components/ui/checkbox";
@@ -52,12 +59,44 @@ import {
 } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
 import { cn } from "@/lib/utils";
+import type { BankInfo } from "@/lib/bank-context";
+
+function formatCompact(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(n >= 10_000 ? 0 : 1)}k`;
+  return n.toString();
+}
+
+// Pads date-only Event Date input ("YYYY-MM-DD") with midnight so the API never sees an ambiguous value.
+function toIsoTimestamp(value: string): string {
+  return value.includes("T") ? value : `${value}T00:00:00`;
+}
+
+function formatTimeAgo(isoDate: string): string {
+  const diff = Date.now() - new Date(isoDate).getTime();
+  const seconds = Math.floor(diff / 1000);
+  if (seconds < 60) return "just now";
+  const minutes = Math.floor(seconds / 60);
+  if (minutes < 60) return `${minutes}m ago`;
+  const hours = Math.floor(minutes / 60);
+  if (hours < 24) return `${hours}h ago`;
+  const days = Math.floor(hours / 24);
+  if (days < 30) return `${days}d ago`;
+  const months = Math.floor(days / 30);
+  if (months < 12) return `${months}mo ago`;
+  return `${Math.floor(months / 12)}y ago`;
+}
 
 function BankSelectorInner() {
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { currentBank, setCurrentBank, banks, loadBanks } = useBank();
+  const tNav = useTranslations("nav");
+  const tNavBank = useTranslations("nav.bank");
+  const tCommon = useTranslations("common");
+  const tAddDocument = useTranslations("addDocument");
+  const { currentBank, setCurrentBank, banks, bankInfos, banksLoading, loadBanks } = useBank();
   const { theme, toggleTheme } = useTheme();
+  const { features } = useFeatures();
   const [open, setOpen] = React.useState(false);
   const [createDialogOpen, setCreateDialogOpen] = React.useState(false);
   const [newBankId, setNewBankId] = React.useState("");
@@ -76,7 +115,7 @@ function BankSelectorInner() {
   const [docDocumentId, setDocDocumentId] = React.useState("");
   const [docTags, setDocTags] = React.useState("");
   const [docObservationScopes, setDocObservationScopes] = React.useState<
-    "per_tag" | "combined" | "all_combinations" | "custom"
+    "per_tag" | "combined" | "all_combinations" | "custom" | "shared"
   >("combined");
   const [docObservationScopesCustom, setDocObservationScopesCustom] = React.useState("");
   const [docMetadata, setDocMetadata] = React.useState("");
@@ -134,8 +173,18 @@ function BankSelectorInner() {
   }, []);
 
   const sortedBanks = React.useMemo(() => {
-    return [...banks].sort((a, b) => a.localeCompare(b));
-  }, [banks]);
+    // Sort by last document inserted descending, then by created_at
+    return [...bankInfos].sort((a, b) => {
+      const aTime = a.last_document_at || a.created_at || "";
+      const bTime = b.last_document_at || b.created_at || "";
+      return bTime.localeCompare(aTime);
+    });
+  }, [bankInfos]);
+
+  const maxFactCount = React.useMemo(
+    () => Math.max(1, ...sortedBanks.map((b) => b.fact_count)),
+    [sortedBanks]
+  );
 
   const handleCreateBank = async () => {
     if (!newBankId.trim()) return;
@@ -163,7 +212,9 @@ function BankSelectorInner() {
           await client.importBankTemplate(newBankId.trim(), manifest);
         } catch (importError) {
           setTemplateError(
-            importError instanceof Error ? importError.message : "Failed to import template"
+            importError instanceof Error
+              ? importError.message
+              : tAddDocument("failedToImportTemplate")
           );
           setIsCreating(false);
           return;
@@ -179,7 +230,7 @@ function BankSelectorInner() {
       setCurrentBank(newBankId.trim());
       router.push(bankRoute(newBankId.trim(), "?view=data"));
     } catch (error) {
-      setCreateError(error instanceof Error ? error.message : "Failed to create bank");
+      setCreateError(error instanceof Error ? error.message : tAddDocument("failedToCreateBank"));
     } finally {
       setIsCreating(false);
     }
@@ -217,8 +268,12 @@ function BankSelectorInner() {
 
   const computeScopes = (
     tags: string[],
-    mode: "per_tag" | "combined" | "all_combinations"
+    mode: "per_tag" | "combined" | "all_combinations" | "custom" | "shared"
   ): string[][] => {
+    // "shared" is tag-independent: a single global (untagged) scope, matching the
+    // server's `parsed === "shared" -> [[]]` handling in consolidator.py.
+    if (mode === "shared") return [[]];
+    if (mode === "custom") return [];
     if (tags.length === 0) return [];
     if (mode === "per_tag") return tags.map((t) => [t]);
     if (mode === "combined") return [tags];
@@ -237,10 +292,10 @@ function BankSelectorInner() {
     return result;
   };
 
-  const emptyFileMeta = () => ({
+  const emptyFileMeta = (documentId = "") => ({
     context: "",
     timestamp: "",
-    document_id: "",
+    document_id: documentId,
     tags: "",
     metadata: "",
     strategy: "",
@@ -251,7 +306,7 @@ function BankSelectorInner() {
   const handleFileSelect = (e: React.ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(e.target.files || []);
     setSelectedFiles((prev) => [...prev, ...files]);
-    setFilesMetadata((prev) => [...prev, ...files.map(emptyFileMeta)]);
+    setFilesMetadata((prev) => [...prev, ...files.map((f) => emptyFileMeta(f.name))]);
     if (fileInputRef.current) {
       fileInputRef.current.value = "";
     }
@@ -294,7 +349,7 @@ function BankSelectorInner() {
 
       const perFileMeta = filesMetadata.map((meta) => ({
         ...(meta.context && { context: meta.context }),
-        ...(meta.timestamp && { timestamp: meta.timestamp + ":00" }),
+        ...(meta.timestamp && { timestamp: toIsoTimestamp(meta.timestamp) }),
         ...(meta.document_id && { document_id: meta.document_id }),
         ...(meta.tags && {
           tags: meta.tags
@@ -320,6 +375,12 @@ function BankSelectorInner() {
       setDocTags("");
       setDocAsync(false);
       setUploadProgress("");
+
+      // Nudge the documents view to surface the new file_convert_retain
+      // operations right away (it derives pending rows from the server).
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("hindsight:documents-refresh"));
+      }
 
       // Navigate to documents view
       router.push(bankRoute(currentBank!, "?view=documents"));
@@ -348,13 +409,13 @@ function BankSelectorInner() {
         timestamp?: string;
         document_id?: string;
         tags?: string[];
-        observation_scopes?: "per_tag" | "combined" | "all_combinations" | string[][];
+        observation_scopes?: "per_tag" | "combined" | "all_combinations" | "shared" | string[][];
         metadata?: Record<string, string>;
         entities?: Array<{ text: string }>;
         strategy?: string;
       } = { content: docContent };
       if (docContext) item.context = docContext;
-      if (docEventDate) item.timestamp = docEventDate + ":00";
+      if (docEventDate) item.timestamp = toIsoTimestamp(docEventDate);
       if (docDocumentId) item.document_id = docDocumentId;
       if (parsedTags.length > 0) item.tags = parsedTags;
       if (docObservationScopes === "per_tag") {
@@ -363,6 +424,8 @@ function BankSelectorInner() {
         item.observation_scopes = "combined";
       } else if (docObservationScopes === "all_combinations") {
         item.observation_scopes = "all_combinations";
+      } else if (docObservationScopes === "shared") {
+        item.observation_scopes = "shared";
       } else if (docObservationScopes === "custom") {
         const customScopes = docObservationScopesCustom
           .split("\n")
@@ -416,7 +479,7 @@ function BankSelectorInner() {
       <div className="flex items-center gap-4 text-sm">
         {/* Logo */}
         <Image
-          src="/logo.png"
+          src={withBasePath("/logo.png")}
           alt="Hindsight"
           width={40}
           height={40}
@@ -442,41 +505,97 @@ function BankSelectorInner() {
               aria-expanded={open}
               className="w-[250px] justify-between font-bold border-2 border-primary hover:bg-accent"
             >
-              <span className="truncate">{currentBank || "Select a memory bank..."}</span>
+              <span className="truncate">{currentBank || tNavBank("select")}</span>
               <ChevronsUpDown className="ml-2 h-4 w-4 shrink-0 opacity-50" />
             </Button>
           </PopoverTrigger>
-          <PopoverContent className="w-[250px] p-0">
+          <PopoverContent className="w-[420px] p-0" align="start">
             <Command>
-              {sortedBanks.length > 0 && <CommandInput placeholder="Search memory banks..." />}
+              {sortedBanks.length > 0 && <CommandInput placeholder={tNavBank("search")} />}
               <CommandList>
-                <CommandEmpty>No memory banks yet.</CommandEmpty>
+                <CommandEmpty>
+                  {banksLoading ? (
+                    <div className="flex items-center justify-center gap-2 py-2">
+                      <div className="h-4 w-4 animate-spin rounded-full border-2 border-primary border-t-transparent" />
+                      <span>{tCommon("loading")}</span>
+                    </div>
+                  ) : (
+                    tNavBank("empty")
+                  )}
+                </CommandEmpty>
                 <CommandGroup>
-                  {sortedBanks.map((bank) => (
-                    <CommandItem
-                      key={bank}
-                      value={bank}
-                      onSelect={(value) => {
-                        setCurrentBank(value);
-                        setOpen(false);
-                        // Preserve current view and subTab when switching banks
-                        const view = searchParams.get("view") || "data";
-                        const subTab = searchParams.get("subTab");
-                        const queryString = subTab
-                          ? `?view=${view}&subTab=${subTab}`
-                          : `?view=${view}`;
-                        router.push(bankRoute(value, queryString));
-                      }}
-                    >
-                      <Check
-                        className={cn(
-                          "mr-2 h-4 w-4",
-                          currentBank === bank ? "opacity-100" : "opacity-0"
-                        )}
-                      />
-                      {bank}
-                    </CommandItem>
-                  ))}
+                  {sortedBanks.map((bank) => {
+                    const barPct = (bank.fact_count / maxFactCount) * 100;
+                    const isSelected = currentBank === bank.bank_id;
+                    return (
+                      <CommandItem
+                        key={bank.bank_id}
+                        value={bank.bank_id}
+                        onSelect={(value) => {
+                          setCurrentBank(value);
+                          setOpen(false);
+                          const view = searchParams.get("view") || "data";
+                          const subTab = searchParams.get("subTab");
+                          const queryString = subTab
+                            ? `?view=${view}&subTab=${subTab}`
+                            : `?view=${view}`;
+                          router.push(bankRoute(value, queryString));
+                        }}
+                        className="relative overflow-hidden py-2.5 mb-0.5 group"
+                      >
+                        {/* Background bar — proportional to memory count */}
+                        <div
+                          className="absolute inset-y-0 left-0 bg-primary/15 dark:bg-primary/20 rounded-[inherit] transition-all"
+                          style={{ width: `${barPct}%` }}
+                        />
+                        <div className="relative flex items-center w-full gap-2">
+                          <Check
+                            className={cn(
+                              "h-4 w-4 shrink-0",
+                              isSelected ? "opacity-100" : "opacity-0"
+                            )}
+                          />
+                          <span className="truncate flex-1 font-medium" title={bank.bank_id}>
+                            {bank.bank_id}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label={tNavBank("copyName")}
+                            title={tNavBank("copyName")}
+                            className="inline-flex h-6 w-6 items-center justify-center rounded hover:bg-accent-foreground/10 opacity-0 group-hover:opacity-100 focus:opacity-100 transition-opacity shrink-0"
+                            onMouseDown={(e) => {
+                              // Stop cmdk from intercepting before onClick fires.
+                              e.stopPropagation();
+                              e.preventDefault();
+                            }}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              navigator.clipboard.writeText(bank.bank_id).then(
+                                () => toast.success(tNavBank("copied")),
+                                () => toast.error(tNavBank("copied"))
+                              );
+                            }}
+                          >
+                            <Copy className="h-3.5 w-3.5" />
+                          </button>
+                          <span className="shrink-0 tabular-nums text-[11px] text-muted-foreground/70">
+                            {bank.fact_count > 0 ? (
+                              <>
+                                {formatCompact(bank.fact_count)}
+                                <span className="ml-1.5 text-muted-foreground/40">
+                                  {bank.last_document_at
+                                    ? formatTimeAgo(bank.last_document_at)
+                                    : ""}
+                                </span>
+                              </>
+                            ) : (
+                              <span className="italic text-muted-foreground/40">empty</span>
+                            )}
+                          </span>
+                        </div>
+                      </CommandItem>
+                    );
+                  })}
                 </CommandGroup>
               </CommandList>
               {/* Footer: Create new bank */}
@@ -489,7 +608,7 @@ function BankSelectorInner() {
                   }}
                 >
                   <Plus className="h-4 w-4" />
-                  <span>Create new bank</span>
+                  <span>{tNavBank("create")}</span>
                 </button>
               </div>
             </Command>
@@ -506,11 +625,11 @@ function BankSelectorInner() {
             size="sm"
             className="h-9 gap-1.5"
             onClick={() => setDocDialogOpen(true)}
-            title="Add document to current bank"
+            title={tAddDocument("addDocumentToCurrentBank")}
             data-add-document
           >
             <Plus className="h-4 w-4" />
-            <span>Add Document</span>
+            <span>{tAddDocument("addDocumentButton")}</span>
           </Button>
         )}
 
@@ -523,7 +642,7 @@ function BankSelectorInner() {
           target="_blank"
           rel="noopener noreferrer"
           className="flex items-center gap-2 px-3 py-2 rounded-lg hover:bg-accent transition-colors text-muted-foreground hover:text-foreground"
-          title="View on GitHub"
+          title={tNav("viewOnGitHub")}
         >
           <Github className="h-5 w-5" />
           <span className="text-sm font-medium">GitHub</span>
@@ -538,19 +657,42 @@ function BankSelectorInner() {
           size="icon"
           onClick={toggleTheme}
           className="h-9 w-9"
-          title={theme === "light" ? "Switch to dark mode" : "Switch to light mode"}
+          title={theme === "light" ? tNav("darkMode") : tNav("lightMode")}
         >
           {theme === "light" ? <Moon className="h-5 w-5" /> : <Sun className="h-5 w-5" />}
         </Button>
 
+        <LanguageSwitcher />
+
+        {features?.access_key_auth && (
+          <>
+            <div className="h-8 w-px bg-border" />
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-9 w-9"
+              title="Logout"
+              onClick={async () => {
+                try {
+                  await fetch(withBasePath("/api/auth/logout"), { method: "POST" });
+                } finally {
+                  window.location.href = withBasePath("/login");
+                }
+              }}
+            >
+              <LogOut className="h-5 w-5" />
+            </Button>
+          </>
+        )}
+
         <Dialog open={createDialogOpen} onOpenChange={setCreateDialogOpen}>
           <DialogContent className="sm:max-w-[550px]">
             <DialogHeader>
-              <DialogTitle>Create New Memory Bank</DialogTitle>
+              <DialogTitle>{tAddDocument("createBankTitle")}</DialogTitle>
             </DialogHeader>
             <div className="py-4 space-y-4">
               <Input
-                placeholder="Enter bank ID..."
+                placeholder={tAddDocument("createBankIdPlaceholder")}
                 value={newBankId}
                 onChange={(e) => setNewBankId(e.target.value)}
                 onKeyDown={(e) => {
@@ -572,7 +714,9 @@ function BankSelectorInner() {
                       }
                     }}
                   />
-                  <label className="text-sm font-medium">Import from template</label>
+                  <label className="text-sm font-medium">
+                    {tAddDocument("importFromTemplateLabel")}
+                  </label>
                 </div>
                 {useTemplate && (
                   <a
@@ -581,15 +725,14 @@ function BankSelectorInner() {
                     rel="noopener noreferrer"
                     className="text-xs text-muted-foreground hover:text-foreground transition-colors"
                   >
-                    Browse templates &rarr;
+                    {tAddDocument("browseTemplates")}
                   </a>
                 )}
               </div>
               {useTemplate && (
                 <div>
                   <p className="text-xs text-muted-foreground mb-2">
-                    Paste a template manifest JSON to pre-configure the bank with settings, mental
-                    models, and directives.
+                    {tAddDocument("templateManifestHelp")}
                   </p>
                   <Textarea
                     placeholder='{"version": "1", "bank": {...}, "mental_models": [...]}'
@@ -619,10 +762,10 @@ function BankSelectorInner() {
                   setTemplateError(null);
                 }}
               >
-                Cancel
+                {tCommon("cancel")}
               </Button>
               <Button onClick={handleCreateBank} disabled={isCreating || !newBankId.trim()}>
-                {isCreating ? "Creating..." : "Create"}
+                {isCreating ? tAddDocument("creating") : tCommon("create")}
               </Button>
             </DialogFooter>
           </DialogContent>
@@ -631,9 +774,9 @@ function BankSelectorInner() {
         <Dialog open={docDialogOpen} onOpenChange={setDocDialogOpen}>
           <DialogContent className="sm:max-w-[750px] max-h-[90vh] flex flex-col">
             <DialogHeader>
-              <DialogTitle>Add New Document</DialogTitle>
+              <DialogTitle>{tAddDocument("dialogTitle")}</DialogTitle>
               <p className="text-sm text-muted-foreground">
-                Add a new document to memory bank:{" "}
+                {tAddDocument("dialogSubtitle")}
                 <span className="font-semibold">{currentBank}</span>
               </p>
             </DialogHeader>
@@ -644,7 +787,7 @@ function BankSelectorInner() {
                 <TabsList className="grid w-full grid-cols-2">
                   <TabsTrigger value="text" className="flex items-center gap-2">
                     <FileText className="h-4 w-4" />
-                    Text
+                    {tAddDocument("tabText")}
                   </TabsTrigger>
                   <TabsTrigger
                     value="upload"
@@ -656,16 +799,18 @@ function BankSelectorInner() {
                     ) : (
                       <Upload className="h-4 w-4" />
                     )}
-                    Upload Files
+                    {tAddDocument("tabUploadFiles")}
                   </TabsTrigger>
                 </TabsList>
 
                 <TabsContent value="text" className="mt-3">
-                  <label className="font-bold block mb-1 text-sm text-foreground">Content *</label>
+                  <label className="font-bold block mb-1 text-sm text-foreground">
+                    {tAddDocument("contentLabel")}
+                  </label>
                   <Textarea
                     value={docContent}
                     onChange={(e) => setDocContent(e.target.value)}
-                    placeholder="Enter the document content..."
+                    placeholder={tAddDocument("contentPlaceholder")}
                     className="min-h-[150px] resize-y"
                     autoFocus
                   />
@@ -676,15 +821,18 @@ function BankSelectorInner() {
                     <div className="flex flex-col items-center justify-center py-8 text-center space-y-3">
                       <Lock className="h-12 w-12 text-muted-foreground/50" />
                       <div>
-                        <p className="font-semibold text-foreground">File Upload API Disabled</p>
+                        <p className="font-semibold text-foreground">
+                          {tAddDocument("fileUploadDisabled")}
+                        </p>
                         <p className="text-sm text-muted-foreground mt-1">
-                          File upload is not enabled on this server.
+                          {tAddDocument("fileUploadDisabledMessage")}
                         </p>
                         <p className="text-xs text-muted-foreground mt-2">
-                          To enable, set{" "}
-                          <code className="bg-muted px-1 py-0.5 rounded">
-                            HINDSIGHT_API_ENABLE_FILE_UPLOAD_API=true
-                          </code>
+                          {tAddDocument.rich("fileUploadEnableHint", {
+                            code: (chunks) => (
+                              <code className="bg-muted px-1 py-0.5 rounded">{chunks}</code>
+                            ),
+                          })}
                         </p>
                       </div>
                     </div>
@@ -704,7 +852,7 @@ function BankSelectorInner() {
                       >
                         <Upload className="h-8 w-8 text-muted-foreground mb-2" />
                         <span className="text-sm text-muted-foreground">
-                          Click to select files or drag and drop
+                          {tAddDocument("clickToSelectFiles")}
                         </span>
                       </label>
 
@@ -730,7 +878,7 @@ function BankSelectorInner() {
                                     type="button"
                                     className="flex items-center gap-1.5 min-w-0 flex-1 text-left hover:opacity-75 transition-opacity"
                                     onClick={() => toggleFileExpanded(index)}
-                                    title="Edit metadata for this file"
+                                    title={tAddDocument("editFileMetadata")}
                                   >
                                     {meta?.expanded ? (
                                       <ChevronDown className="h-4 w-4 shrink-0 text-muted-foreground" />
@@ -778,10 +926,10 @@ function BankSelectorInner() {
                                           <div className="grid grid-cols-2 gap-2">
                                             <div>
                                               <label className="font-bold block mb-1 text-sm text-foreground">
-                                                Event Date
+                                                {tAddDocument("eventDateLabel")}
                                               </label>
                                               <Input
-                                                type="datetime-local"
+                                                type="date"
                                                 value={meta.timestamp}
                                                 onChange={(e) =>
                                                   updateFileMeta(index, "timestamp", e.target.value)
@@ -791,7 +939,7 @@ function BankSelectorInner() {
                                             </div>
                                             <div>
                                               <label className="font-bold block mb-1 text-sm text-foreground">
-                                                Document ID
+                                                {tAddDocument("documentIdLabel")}
                                               </label>
                                               <Input
                                                 value={meta.document_id}
@@ -802,14 +950,14 @@ function BankSelectorInner() {
                                                     e.target.value
                                                   )
                                                 }
-                                                placeholder="Optional ID..."
+                                                placeholder={tAddDocument("fileIdPlaceholder")}
                                                 className="h-8 text-sm"
                                               />
                                             </div>
                                           </div>
                                           <div>
                                             <label className="font-bold block mb-1 text-sm text-foreground">
-                                              Strategy
+                                              {tAddDocument("strategyLabel")}
                                             </label>
                                             {bankStrategies.length > 0 ? (
                                               <Select
@@ -828,7 +976,7 @@ function BankSelectorInner() {
                                                 <SelectContent>
                                                   <SelectItem value="__none__">
                                                     <span className="text-muted-foreground italic">
-                                                      Default
+                                                      {tAddDocument("strategyDefault")}
                                                     </span>
                                                   </SelectItem>
                                                   {bankStrategies.map((name) => (
@@ -844,7 +992,7 @@ function BankSelectorInner() {
                                                 onChange={(e) =>
                                                   updateFileMeta(index, "strategy", e.target.value)
                                                 }
-                                                placeholder="Strategy name (optional)..."
+                                                placeholder={tAddDocument("strategyPlaceholder")}
                                                 className="h-8 text-sm"
                                               />
                                             )}
@@ -853,33 +1001,32 @@ function BankSelectorInner() {
                                         <TabsContent value="tags" className="mt-0 space-y-2">
                                           <div>
                                             <label className="font-bold block mb-1 text-sm text-foreground">
-                                              Tags
+                                              {tAddDocument("tagsLabel")}
                                             </label>
                                             <Input
                                               value={meta.tags}
                                               onChange={(e) =>
                                                 updateFileMeta(index, "tags", e.target.value)
                                               }
-                                              placeholder="tag1, tag2..."
+                                              placeholder={tAddDocument("fileTagsPlaceholder")}
                                               className="h-8 text-sm"
                                             />
                                             <p className="text-xs text-muted-foreground mt-1">
-                                              Comma-separated — used to filter memories during
-                                              recall/reflect
+                                              {tAddDocument("fileTagsHelp")}
                                             </p>
                                           </div>
                                         </TabsContent>
                                         <TabsContent value="source" className="mt-0 space-y-2">
                                           <div>
                                             <label className="font-bold block mb-1 text-sm text-foreground">
-                                              Context
+                                              {tAddDocument("contextLabel")}
                                             </label>
                                             <Input
                                               value={meta.context}
                                               onChange={(e) =>
                                                 updateFileMeta(index, "context", e.target.value)
                                               }
-                                              placeholder="Optional context..."
+                                              placeholder={tAddDocument("fileContextPlaceholder")}
                                               className="h-8 text-sm"
                                             />
                                           </div>
@@ -918,12 +1065,14 @@ function BankSelectorInner() {
               {/* Context — text tab only */}
               {docTab === "text" && (
                 <div>
-                  <label className="font-bold block mb-1 text-sm text-foreground">Context</label>
+                  <label className="font-bold block mb-1 text-sm text-foreground">
+                    {tAddDocument("contextLabel")}
+                  </label>
                   <Input
                     type="text"
                     value={docContext}
                     onChange={(e) => setDocContext(e.target.value)}
-                    placeholder="Optional context about this document..."
+                    placeholder={tAddDocument("contextPlaceholder")}
                   />
                 </div>
               )}
@@ -961,10 +1110,10 @@ function BankSelectorInner() {
                         <div className="grid grid-cols-2 gap-3">
                           <div>
                             <label className="font-bold block mb-1 text-sm text-foreground">
-                              Event Date
+                              {tAddDocument("eventDateLabel")}
                             </label>
                             <Input
-                              type="datetime-local"
+                              type="date"
                               value={docEventDate}
                               onChange={(e) => setDocEventDate(e.target.value)}
                               className="text-foreground"
@@ -972,19 +1121,19 @@ function BankSelectorInner() {
                           </div>
                           <div>
                             <label className="font-bold block mb-1 text-sm text-foreground">
-                              Document ID
+                              {tAddDocument("documentIdLabel")}
                             </label>
                             <Input
                               type="text"
                               value={docDocumentId}
                               onChange={(e) => setDocDocumentId(e.target.value)}
-                              placeholder="Optional document identifier..."
+                              placeholder={tAddDocument("documentIdPlaceholder")}
                             />
                           </div>
                         </div>
                         <div>
                           <label className="font-bold block mb-1 text-sm text-foreground">
-                            Strategy
+                            {tAddDocument("strategyLabel")}
                           </label>
                           {bankStrategies.length > 0 ? (
                             <Select
@@ -996,7 +1145,9 @@ function BankSelectorInner() {
                               </SelectTrigger>
                               <SelectContent>
                                 <SelectItem value="__none__">
-                                  <span className="text-muted-foreground italic">Default</span>
+                                  <span className="text-muted-foreground italic">
+                                    {tAddDocument("strategyDefault")}
+                                  </span>
                                 </SelectItem>
                                 {bankStrategies.map((name) => (
                                   <SelectItem key={name} value={name}>
@@ -1010,11 +1161,11 @@ function BankSelectorInner() {
                               type="text"
                               value={docStrategy}
                               onChange={(e) => setDocStrategy(e.target.value)}
-                              placeholder="Strategy name (optional)..."
+                              placeholder={tAddDocument("strategyPlaceholder")}
                             />
                           )}
                           <p className="text-xs text-muted-foreground mt-1">
-                            Override the bank&apos;s default extraction strategy for this document.
+                            {tAddDocument("strategyHelpText")}
                           </p>
                         </div>
                         <div className="flex items-center gap-2">
@@ -1027,7 +1178,7 @@ function BankSelectorInner() {
                             htmlFor="async-doc"
                             className="text-sm cursor-pointer text-foreground"
                           >
-                            Process in background (async)
+                            {tAddDocument("asyncLabel")}
                           </label>
                         </div>
                       </TabsContent>
@@ -1035,27 +1186,32 @@ function BankSelectorInner() {
                       <TabsContent value="tags" className="mt-0 space-y-3">
                         <div>
                           <label className="font-bold block mb-1 text-sm text-foreground">
-                            Tags
+                            {tAddDocument("tagsLabel")}
                           </label>
                           <Input
                             type="text"
                             value={docTags}
                             onChange={(e) => setDocTags(e.target.value)}
-                            placeholder="user_alice, session_123, project_x"
+                            placeholder={tAddDocument("tagsPlaceholder")}
                           />
                           <p className="text-xs text-muted-foreground mt-1">
-                            Comma-separated — used to filter memories during recall/reflect
+                            {tAddDocument("tagsHelpText")}
                           </p>
                         </div>
                         <div>
                           <label className="font-bold block mb-1 text-sm text-foreground">
-                            Observation Scopes
+                            {tAddDocument("observationScopesLabel")}
                           </label>
                           <Select
                             value={docObservationScopes}
                             onValueChange={(v) =>
                               setDocObservationScopes(
-                                v as "per_tag" | "combined" | "all_combinations" | "custom"
+                                v as
+                                  | "per_tag"
+                                  | "combined"
+                                  | "all_combinations"
+                                  | "custom"
+                                  | "shared"
                               )
                             }
                           >
@@ -1063,13 +1219,28 @@ function BankSelectorInner() {
                               <SelectValue />
                             </SelectTrigger>
                             <SelectContent>
-                              <SelectItem value="per_tag">Per tag</SelectItem>
+                              <SelectItem value="per_tag">
+                                {tAddDocument("observationScopePerTag")}
+                              </SelectItem>
                               <SelectItem value="combined">Combined</SelectItem>
-                              <SelectItem value="all_combinations">All combinations</SelectItem>
-                              <SelectItem value="custom">Custom</SelectItem>
+                              <SelectItem value="all_combinations">
+                                {tAddDocument("observationScopeAllCombinations")}
+                              </SelectItem>
+                              <SelectItem value="shared">
+                                {tAddDocument("observationScopeShared")}
+                              </SelectItem>
+                              <SelectItem value="custom">
+                                {tAddDocument("observationScopeCustom")}
+                              </SelectItem>
                             </SelectContent>
                           </Select>
+                          {docObservationScopes === "shared" && (
+                            <p className="text-xs text-muted-foreground mt-1.5 italic">
+                              {tAddDocument("observationScopeSharedHelp")}
+                            </p>
+                          )}
                           {docObservationScopes !== "custom" &&
+                            docObservationScopes !== "shared" &&
                             (() => {
                               const tags = docTags
                                 .split(",")
@@ -1080,7 +1251,7 @@ function BankSelectorInner() {
                               if (tags.length === 0) {
                                 return (
                                   <p className="text-xs text-muted-foreground/60 mt-1.5 italic">
-                                    Add tags above to preview observation scopes
+                                    {tAddDocument("observationScopesEmpty")}
                                   </p>
                                 );
                               }
@@ -1098,7 +1269,7 @@ function BankSelectorInner() {
                                   ))}
                                   {scopes.length > MAX && (
                                     <li className="text-xs text-muted-foreground">
-                                      +{scopes.length - MAX} more scopes
+                                      {tAddDocument("moreScopes", { count: scopes.length - MAX })}
                                     </li>
                                   )}
                                 </ul>
@@ -1127,7 +1298,11 @@ function BankSelectorInner() {
                             className="min-h-[72px] resize-y font-mono text-sm"
                           />
                           <p className="text-xs text-muted-foreground mt-1">
-                            One <code className="bg-muted px-0.5 rounded">key: value</code> per line
+                            {tAddDocument.rich("metadataHelpText", {
+                              code: (chunks) => (
+                                <code className="bg-muted px-0.5 rounded">{chunks}</code>
+                              ),
+                            })}
                           </p>
                         </div>
                         <div>
@@ -1141,7 +1316,7 @@ function BankSelectorInner() {
                             placeholder="Alice, Google, ML model"
                           />
                           <p className="text-xs text-muted-foreground mt-1">
-                            Comma-separated hints merged with auto-extracted entities
+                            {tAddDocument("entitiesHelpText")}
                           </p>
                         </div>
                       </TabsContent>
@@ -1150,6 +1325,13 @@ function BankSelectorInner() {
                 </div>
               )}
             </div>
+
+            {features?.store_document_text === false && (
+              <div className="flex items-start gap-2 rounded-md border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-700 dark:text-amber-400">
+                <Lock className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+                <span>{tAddDocument("textNotStoredWarning")}</span>
+              </div>
+            )}
 
             <DialogFooter>
               <Button
@@ -1172,14 +1354,16 @@ function BankSelectorInner() {
                   setUploadProgress("");
                 }}
               >
-                Cancel
+                {tAddDocument("cancel")}
               </Button>
               {docTab === "text" ? (
                 <Button
                   onClick={handleCreateDocument}
                   disabled={isCreatingDoc || !docContent.trim()}
                 >
-                  {isCreatingDoc ? "Adding..." : "Add Document"}
+                  {isCreatingDoc
+                    ? tAddDocument("addingDocument")
+                    : tAddDocument("addDocumentSubmit")}
                 </Button>
               ) : (
                 <Button
@@ -1187,8 +1371,8 @@ function BankSelectorInner() {
                   disabled={isCreatingDoc || selectedFiles.length === 0}
                 >
                   {isCreatingDoc
-                    ? uploadProgress || "Uploading..."
-                    : `Upload ${selectedFiles.length} File${selectedFiles.length !== 1 ? "s" : ""}`}
+                    ? uploadProgress || tAddDocument("uploading")
+                    : tAddDocument("uploadFiles", { count: selectedFiles.length })}
                 </Button>
               )}
             </DialogFooter>
@@ -1206,7 +1390,7 @@ export function BankSelector() {
         <div className="bg-card text-card-foreground px-5 py-3 border-b-4 border-primary-gradient">
           <div className="flex items-center gap-4 text-sm">
             <Image
-              src="/logo.png"
+              src={withBasePath("/logo.png")}
               alt="Hindsight"
               width={40}
               height={40}

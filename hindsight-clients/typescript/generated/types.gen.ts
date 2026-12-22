@@ -242,7 +242,7 @@ export type BankConfigUpdate = {
 /**
  * BankListItem
  *
- * Bank list item with profile summary.
+ * Bank list item with profile summary and stats.
  */
 export type BankListItem = {
   /**
@@ -266,6 +266,14 @@ export type BankListItem = {
    * Updated At
    */
   updated_at?: string | null;
+  /**
+   * Fact Count
+   */
+  fact_count?: number;
+  /**
+   * Last Document At
+   */
+  last_document_at?: string | null;
 };
 
 /**
@@ -278,6 +286,28 @@ export type BankListResponse = {
    * Banks
    */
   banks: Array<BankListItem>;
+};
+
+/**
+ * BankLlmHealthResponse
+ *
+ * Per-bank LLM connectivity probe across retain/consolidation/reflect. Operations
+ * that share a configuration are probed once. Discloses status only — never the
+ * provider, model, endpoint, API key, or raw error.
+ */
+export type BankLlmHealthResponse = {
+  /**
+   * Bank Id
+   *
+   * Bank identifier
+   */
+  bank_id: string;
+  /**
+   * Operations
+   *
+   * Connectivity status per operation (retain, consolidation, reflect)
+   */
+  operations: Array<LlmOperationHealth>;
 };
 
 /**
@@ -368,7 +398,7 @@ export type BankStatsResponse = {
   /**
    * Operations By Status
    *
-   * Async operations grouped by status (pending, in_progress, completed, failed, cancelled).
+   * Async operations grouped by status (pending, processing, completed, failed, cancelled).
    */
   operations_by_status?: {
     [key: string]: number;
@@ -435,9 +465,15 @@ export type BankTemplateConfig = {
   /**
    * Retain Chunk Size
    *
-   * Max token size for each content chunk
+   * Target max characters for each content chunk
    */
   retain_chunk_size?: number | null;
+  /**
+   * Retain Structured Chunk Size
+   *
+   * Max characters for a single JSONL line or conversation turn to keep whole; defaults to retain_chunk_size when unset
+   */
+  retain_structured_chunk_size?: number | null;
   /**
    * Enable Observations
    *
@@ -532,6 +568,14 @@ export type BankTemplateConfig = {
    * Max observations to retain per consolidation scope
    */
   max_observations_per_scope?: number | null;
+  /**
+   * Observation Scope Limits
+   *
+   * Per-scope overrides of max_observations_per_scope: [{"scope": ["run_*", "shared"], "limit": 1}]. Each scope is a list of fnmatch tag-globs; a consolidation scope matches under exact cover (every tag matched by a glob and every glob matched by a tag). The first matching rule wins; unmatched scopes fall back to max_observations_per_scope.
+   */
+  observation_scope_limits?: Array<{
+    [key: string]: unknown;
+  }> | null;
   /**
    * Reflect Source Facts Max Tokens
    *
@@ -791,6 +835,18 @@ export type BodyFileRetain = {
 };
 
 /**
+ * Body_import_documents
+ */
+export type BodyImportDocuments = {
+  /**
+   * File
+   *
+   * Transfer ZIP archive
+   */
+  file: Blob | File;
+};
+
+/**
  * Budget
  *
  * Budget levels for recall/reflect operations.
@@ -930,6 +986,20 @@ export type ClearMemoryObservationsResponse = {
 };
 
 /**
+ * ConsolidationRequest
+ *
+ * Request model for consolidation trigger endpoint.
+ */
+export type ConsolidationRequest = {
+  /**
+   * Observation Scopes
+   *
+   * Optional list of tag scopes to consolidate. Each scope is a list of tags. Only unconsolidated memories whose tags contain all tags in at least one scope will be processed. If omitted, all unconsolidated memories are processed.
+   */
+  observation_scopes?: Array<Array<string>> | null;
+};
+
+/**
  * ConsolidationResponse
  *
  * Response model for consolidation trigger endpoint.
@@ -1022,9 +1092,15 @@ export type CreateBankRequest = {
   /**
    * Retain Chunk Size
    *
-   * Maximum token size for each content chunk during retain.
+   * Target maximum characters for each content chunk during retain.
    */
   retain_chunk_size?: number | null;
+  /**
+   * Retain Structured Chunk Size
+   *
+   * Maximum characters for a single JSONL line or conversation turn to keep whole during retain. Defaults to retain_chunk_size when unset.
+   */
+  retain_structured_chunk_size?: number | null;
   /**
    * Enable Observations
    *
@@ -1160,7 +1236,7 @@ export type CreateWebhookRequest = {
   /**
    * Event Types
    *
-   * List of event types to deliver. Currently supported: 'consolidation.completed'
+   * List of event types to deliver. Supported: 'retain.completed', 'consolidation.completed', 'memory_defense.triggered'.
    */
   event_types?: Array<string>;
   /**
@@ -1302,6 +1378,26 @@ export type DispositionTraits = {
 };
 
 /**
+ * DocumentImportSubmitResponse
+ *
+ * Response for the async document-import endpoint (202).
+ *
+ * The import runs in the background; poll the operations endpoint for status.
+ * The imported/skipped counts (documents_imported, facts_imported,
+ * observations_imported, etc.) are written to the operation's result_metadata.
+ */
+export type DocumentImportSubmitResponse = {
+  /**
+   * Operation Id
+   */
+  operation_id: string;
+  /**
+   * Status
+   */
+  status?: string;
+};
+
+/**
  * DocumentResponse
  *
  * Response model for get document endpoint.
@@ -1318,7 +1414,7 @@ export type DocumentResponse = {
   /**
    * Original Text
    */
-  original_text: string;
+  original_text: string | null;
   /**
    * Content Hash
    */
@@ -1335,6 +1431,14 @@ export type DocumentResponse = {
    * Memory Unit Count
    */
   memory_unit_count: number;
+  /**
+   * Nodes By Fact Type
+   *
+   * Memory count per fact type (world, experience, observation)
+   */
+  nodes_by_fact_type?: {
+    [key: string]: number;
+  } | null;
   /**
    * Tags
    *
@@ -1357,6 +1461,98 @@ export type DocumentResponse = {
   retain_params?: {
     [key: string]: unknown;
   } | null;
+  /**
+   * Observation Scopes
+   *
+   * The observation_scopes spec configured at retain time (e.g. 'all_combinations', 'per_tag', or explicit tag-set lists), captured into retain_params. None when none was set (default 'combined' scoping) or for documents retained before this was captured.
+   */
+  observation_scopes?: string | Array<Array<string>> | null;
+};
+
+/**
+ * DryRunExtractRequest
+ *
+ * Request to run fact extraction ONLY (no resolution/links/embeddings/persistence).
+ *
+ * Every field below the content/context/date is a prompt-affecting override applied just for this
+ * call — used to preview what a candidate retain mission (or any extraction setting) would extract,
+ * without changing the bank. Unset (null) fields fall back to the bank's resolved config.
+ */
+export type DryRunExtractRequest = {
+  /**
+   * Content
+   *
+   * Text to extract facts from (e.g. a document or a single chunk).
+   */
+  content: string;
+  /**
+   * Context
+   *
+   * Optional context about the content.
+   */
+  context?: string;
+  /**
+   * Timestamp
+   *
+   * Reference timestamp for resolving relative times (ISO 8601).
+   */
+  timestamp?: string | null;
+  /**
+   * Agent Name
+   *
+   * Narrator override (memory owner) primed in the prompt.
+   */
+  agent_name?: string | null;
+  /**
+   * Retain Mission
+   */
+  retain_mission?: string | null;
+  /**
+   * Retain Extraction Mode
+   */
+  retain_extraction_mode?: string | null;
+  /**
+   * Retain Custom Instructions
+   */
+  retain_custom_instructions?: string | null;
+  /**
+   * Retain Extract Causal Links
+   */
+  retain_extract_causal_links?: boolean | null;
+  /**
+   * Retain Chunk Size
+   */
+  retain_chunk_size?: number | null;
+  /**
+   * Entity Labels
+   */
+  entity_labels?: Array<unknown> | null;
+  /**
+   * Entities Allow Free Form
+   */
+  entities_allow_free_form?: boolean | null;
+  /**
+   * Llm Output Language
+   */
+  llm_output_language?: string | null;
+};
+
+/**
+ * DryRunExtractionResult
+ *
+ * Result of dry-run fact extraction: candidate facts plus aggregated LLM token usage.
+ */
+export type DryRunExtractionResult = {
+  /**
+   * Facts
+   *
+   * Candidate facts the retain step would extract.
+   */
+  facts?: Array<ExtractedFact>;
+  /**
+   * Aggregated token usage across the extraction LLM calls.
+   */
+  usage?: TokenUsage;
 };
 
 /**
@@ -1558,6 +1754,48 @@ export type EntityStateResponse = {
 };
 
 /**
+ * ExtractedFact
+ *
+ * A single candidate fact produced by dry-run extraction (no resolution/links/persistence).
+ *
+ * A deliberate subset of the persisted memory-unit shape — only the fields a fresh extraction
+ * yields. Storage/consolidation/curation fields (id, document_id, chunk_id, proof_count, state, …)
+ * are omitted because nothing is stored. Entities are raw, unresolved names.
+ */
+export type ExtractedFact = {
+  /**
+   * Text
+   *
+   * The extracted fact text.
+   */
+  text: string;
+  /**
+   * Fact Type
+   *
+   * Perspective classification: 'world' or 'experience'.
+   */
+  fact_type: string;
+  /**
+   * Occurred Start
+   *
+   * ISO timestamp the fact's event started, if dated.
+   */
+  occurred_start?: string | null;
+  /**
+   * Occurred End
+   *
+   * ISO timestamp the fact's event ended, if dated.
+   */
+  occurred_end?: string | null;
+  /**
+   * Entities
+   *
+   * Raw (unresolved) entity names mentioned in the fact.
+   */
+  entities?: Array<string>;
+};
+
+/**
  * FactsIncludeOptions
  *
  * Options for including facts (based_on) in reflect results.
@@ -1597,11 +1835,47 @@ export type FeaturesInfo = {
    */
   bank_config_api: boolean;
   /**
+   * Bank Llm Health
+   *
+   * Whether the per-bank LLM connectivity probe is enabled
+   */
+  bank_llm_health: boolean;
+  /**
    * File Upload Api
    *
    * Whether file upload/conversion API is enabled
    */
   file_upload_api: boolean;
+  /**
+   * Document Export Api
+   *
+   * Whether the document export endpoint is enabled
+   */
+  document_export_api: boolean;
+  /**
+   * Document Import Api
+   *
+   * Whether the document import endpoint is enabled
+   */
+  document_import_api: boolean;
+  /**
+   * Audit Log
+   *
+   * Whether audit logging is enabled
+   */
+  audit_log: boolean;
+  /**
+   * Llm Trace
+   *
+   * Whether per-bank LLM request tracing is enabled
+   */
+  llm_trace: boolean;
+  /**
+   * Store Document Text
+   *
+   * Whether raw source text is persisted. When false, document/chunk source text is not stored.
+   */
+  store_document_text: boolean;
 };
 
 /**
@@ -1683,6 +1957,233 @@ export type IncludeOptions = {
 };
 
 /**
+ * LLMRequestEntry
+ *
+ * A single LLM request trace row, as returned by the read API.
+ */
+export type LlmRequestEntry = {
+  /**
+   * Id
+   */
+  id: string;
+  /**
+   * Bank Id
+   */
+  bank_id: string | null;
+  /**
+   * Operation
+   */
+  operation: string | null;
+  /**
+   * Scope
+   */
+  scope: string | null;
+  /**
+   * Trace Id
+   */
+  trace_id: string | null;
+  /**
+   * Span Id
+   */
+  span_id: string | null;
+  /**
+   * Parent Span Id
+   */
+  parent_span_id: string | null;
+  /**
+   * Provider
+   */
+  provider: string | null;
+  /**
+   * Model
+   */
+  model: string | null;
+  /**
+   * Status
+   */
+  status: string;
+  /**
+   * Started At
+   */
+  started_at: string | null;
+  /**
+   * Ended At
+   */
+  ended_at: string | null;
+  /**
+   * Duration Ms
+   */
+  duration_ms: number | null;
+  /**
+   * Input Tokens
+   */
+  input_tokens: number | null;
+  /**
+   * Output Tokens
+   */
+  output_tokens: number | null;
+  /**
+   * Cached Tokens
+   */
+  cached_tokens: number | null;
+  /**
+   * Total Tokens
+   */
+  total_tokens: number | null;
+  /**
+   * Input
+   */
+  input?: unknown;
+  /**
+   * Output
+   */
+  output?: unknown;
+  /**
+   * Error
+   */
+  error: string | null;
+  /**
+   * Llm Info
+   */
+  llm_info: {
+    [key: string]: unknown;
+  };
+  /**
+   * Metadata
+   */
+  metadata: {
+    [key: string]: unknown;
+  };
+};
+
+/**
+ * LLMRequestListResponse
+ *
+ * Paginated list of LLM request traces for a bank.
+ */
+export type LlmRequestListResponse = {
+  /**
+   * Bank Id
+   */
+  bank_id: string;
+  /**
+   * Total
+   */
+  total: number;
+  /**
+   * Limit
+   */
+  limit: number;
+  /**
+   * Offset
+   */
+  offset: number;
+  /**
+   * Items
+   */
+  items: Array<LlmRequestEntry>;
+};
+
+/**
+ * LLMRequestStatsBucket
+ *
+ * A single time bucket in LLM request stats.
+ */
+export type LlmRequestStatsBucket = {
+  /**
+   * Time
+   */
+  time: string;
+  /**
+   * Statuses
+   */
+  statuses: {
+    [key: string]: number;
+  };
+  /**
+   * Total
+   */
+  total: number;
+  tokens: LlmRequestTokenSums;
+};
+
+/**
+ * LLMRequestStatsResponse
+ *
+ * LLM request counts and token sums grouped by time bucket.
+ */
+export type LlmRequestStatsResponse = {
+  /**
+   * Bank Id
+   */
+  bank_id: string;
+  /**
+   * Period
+   */
+  period: string;
+  /**
+   * Trunc
+   */
+  trunc: string;
+  /**
+   * Start
+   */
+  start: string;
+  /**
+   * Buckets
+   */
+  buckets: Array<LlmRequestStatsBucket>;
+};
+
+/**
+ * LLMRequestTokenSums
+ *
+ * Token totals for a time bucket.
+ */
+export type LlmRequestTokenSums = {
+  /**
+   * Input
+   */
+  input: number;
+  /**
+   * Output
+   */
+  output: number;
+  /**
+   * Cached
+   */
+  cached: number;
+  /**
+   * Total
+   */
+  total: number;
+};
+
+/**
+ * ListChunksResponse
+ *
+ * Response model for listing chunks of a document.
+ */
+export type ListChunksResponse = {
+  /**
+   * Items
+   */
+  items: Array<ChunkResponse>;
+  /**
+   * Total
+   */
+  total: number;
+  /**
+   * Limit
+   */
+  limit: number;
+  /**
+   * Offset
+   */
+  offset: number;
+};
+
+/**
  * ListDocumentsResponse
  *
  * Response model for list documents endpoint.
@@ -1759,6 +2260,39 @@ export type ListTagsResponse = {
 };
 
 /**
+ * LlmOperationHealth
+ *
+ * LLM connectivity status for a single operation. Status only — no provider/model/
+ * endpoint/error, so the probe never discloses the LLM configuration.
+ */
+export type LlmOperationHealth = {
+  /**
+   * LlmHealthOperation
+   *
+   * Operation whose LLM was probed
+   */
+  operation: "retain" | "consolidation" | "reflect";
+  /**
+   * Ok
+   *
+   * True only when the probe connected successfully
+   */
+  ok: boolean;
+  /**
+   * LlmHealthStatus
+   *
+   * 'connected'; 'not_configured' (provider is 'none'); 'auth_failed' (rejected — usually a wrong/expired API key); 'unreachable' (call failed); 'timeout'
+   */
+  status: "connected" | "not_configured" | "auth_failed" | "unreachable" | "timeout";
+  /**
+   * Latency Ms
+   *
+   * Round-trip latency of the probe call
+   */
+  latency_ms?: number | null;
+};
+
+/**
  * MemoriesTimeseriesResponse
  *
  * Time-series of memory ingestion bucketed by time and fact type.
@@ -1780,6 +2314,12 @@ export type MemoriesTimeseriesResponse = {
    * Bucket granularity: minute, hour, day.
    */
   trunc: string;
+  /**
+   * Time Field
+   *
+   * Timestamp column used to assign each row to a bucket. `created_at` shows ingest time; `mentioned_at` / `occurred_start` show event time (falls back to `created_at` per row when null).
+   */
+  time_field?: string;
   /**
    * Buckets
    *
@@ -1835,12 +2375,13 @@ export type MemoryItem = {
   /**
    * ObservationScopes
    *
-   * How to scope observations during consolidation. 'per_tag' runs one consolidation pass per individual tag, creating separate observations for each tag. 'combined' (default) runs a single pass with all tags together. A list of tag lists runs one pass per inner list, giving full control over which combinations to use.
+   * How to scope observations during consolidation. 'per_tag' runs one consolidation pass per individual tag, creating separate observations for each tag. 'combined' (default) runs a single pass with all tags together. 'shared' runs a single pass over one global, untagged scope, so memories consolidate together regardless of their tags — useful for deduplicating across volatile per-call provenance tags (e.g. per-session ids) while keeping those tags on the source facts. A list of tag lists runs one pass per inner list, giving full control over which combinations to use.
    */
   observation_scopes?:
     | "per_tag"
     | "combined"
     | "all_combinations"
+    | "shared"
     | Array<Array<string>>
     | null;
   /**
@@ -1981,6 +2522,12 @@ export type MentalModelTriggerInput = {
    */
   refresh_after_consolidation?: boolean;
   /**
+   * Refresh Cron
+   *
+   * Cron expression (UTC, standard 5-field syntax, e.g. '0 3 * * *' for daily at 03:00 UTC) for refreshing this mental model on a fixed schedule. Mutually exclusive with refresh_after_consolidation — a model refreshes either after consolidation or on a cron schedule, not both. A scheduled refresh only runs when the model is stale (new memories in its scope since the last refresh); if nothing changed, the tick is skipped to avoid a wasted LLM call. null = no schedule.
+   */
+  refresh_cron?: string | null;
+  /**
    * Fact Types
    *
    * Filter which fact types are retrieved during reflect. None means all types (world, experience, observation).
@@ -2003,15 +2550,13 @@ export type MentalModelTriggerInput = {
    *
    * Override how the model's tags filter memories during refresh. If not set, defaults to 'all_strict' when the model has tags (security isolation) or 'any' when the model has no tags. Set to 'any' to include untagged memories alongside tagged ones during refresh.
    */
-  tags_match?: "any" | "all" | "any_strict" | "all_strict" | null;
+  tags_match?: "any" | "all" | "any_strict" | "all_strict" | "exact" | null;
   /**
    * Tag Groups
    *
    * Compound boolean tag expressions to use during refresh instead of the model's own tags. When set, these tag groups are passed to reflect and the model's flat tags are NOT used for filtering. Supports nested and/or/not expressions for complex tag-based scoping.
    */
-  tag_groups?: Array<
-    TagGroupLeaf | TagGroupAndInput | TagGroupOrInput | TagGroupNotInput
-  > | null;
+  tag_groups?: Array<TagGroupLeaf | TagGroupAndInput | TagGroupOrInput | TagGroupNotInput> | null;
   /**
    * Include Chunks
    *
@@ -2051,6 +2596,12 @@ export type MentalModelTriggerOutput = {
    */
   refresh_after_consolidation?: boolean;
   /**
+   * Refresh Cron
+   *
+   * Cron expression (UTC, standard 5-field syntax, e.g. '0 3 * * *' for daily at 03:00 UTC) for refreshing this mental model on a fixed schedule. Mutually exclusive with refresh_after_consolidation — a model refreshes either after consolidation or on a cron schedule, not both. A scheduled refresh only runs when the model is stale (new memories in its scope since the last refresh); if nothing changed, the tick is skipped to avoid a wasted LLM call. null = no schedule.
+   */
+  refresh_cron?: string | null;
+  /**
    * Fact Types
    *
    * Filter which fact types are retrieved during reflect. None means all types (world, experience, observation).
@@ -2073,7 +2624,7 @@ export type MentalModelTriggerOutput = {
    *
    * Override how the model's tags filter memories during refresh. If not set, defaults to 'all_strict' when the model has tags (security isolation) or 'any' when the model has no tags. Set to 'any' to include untagged memories alongside tagged ones during refresh.
    */
-  tags_match?: "any" | "all" | "any_strict" | "all_strict" | null;
+  tags_match?: "any" | "all" | "any_strict" | "all_strict" | "exact" | null;
   /**
    * Tag Groups
    *
@@ -2103,6 +2654,125 @@ export type MentalModelTriggerOutput = {
 };
 
 /**
+ * MinScores
+ *
+ * Optional per-stage score floors for recall (all inclusive, AND-ed).
+ *
+ * ``semantic`` and ``keyword`` are **retrieval-level** cutoffs pushed into the SQL
+ * arms (overriding the global ``semantic_min_similarity`` / ``bm25_min_score``
+ * config for this request), so they prune weak matches before fusion. ``reranker``
+ * and ``final`` are **post-query** filters applied to the scored results after
+ * reranking. Any field left None imposes no floor; all-None (the default) means
+ * no score filtering.
+ */
+export type MinScores = {
+  /**
+   * Semantic
+   *
+   * Retrieval-level: minimum vector similarity (0-1).
+   */
+  semantic?: number | null;
+  /**
+   * Keyword
+   *
+   * Retrieval-level: minimum keyword/full-text (BM25) score.
+   */
+  keyword?: number | null;
+  /**
+   * Reranker
+   *
+   * Post-query: minimum normalized reranker score (0-1).
+   */
+  reranker?: number | null;
+  /**
+   * Final
+   *
+   * Post-query: minimum final ranking score.
+   */
+  final?: number | null;
+};
+
+/**
+ * ObservationScope
+ *
+ * A distinct observation scope: an exact tag set plus its observation count.
+ */
+export type ObservationScope = {
+  /**
+   * Tags
+   *
+   * The exact tag set defining this scope (normalized order). Empty list is the global/untagged scope.
+   */
+  tags: Array<string>;
+  /**
+   * Count
+   *
+   * Number of observations that live under this scope
+   */
+  count: number;
+};
+
+/**
+ * ObservationScopesResponse
+ *
+ * Response model for the observation scopes enumeration endpoint.
+ */
+export type ObservationScopesResponse = {
+  /**
+   * Scopes
+   *
+   * Distinct observation scopes, most populous first
+   */
+  scopes: Array<ObservationScope>;
+};
+
+/**
+ * OperationProgress
+ *
+ * Last-known progress snapshot for a long-running async operation.
+ *
+ * Written at coarse phase/batch boundaries by the worker (consolidation, batch
+ * retain). Lets an operator polling the operation status API distinguish a healthy
+ * long-running job (``processed`` advancing across polls) from a frozen one (same
+ * numbers, no movement in ``at``). Absent (``null``) on operations that never
+ * reached a checkpoint — completed-instantly or pre-feature rows.
+ */
+export type OperationProgress = {
+  /**
+   * Stage
+   *
+   * Coarse phase the operation last reported (e.g. 'processing_batch').
+   */
+  stage: string;
+  /**
+   * At
+   *
+   * ISO-8601 timestamp when this snapshot was written.
+   */
+  at: string;
+  /**
+   * Processed
+   *
+   * Units of work finished so far (sub-batches, memories), when known.
+   */
+  processed?: number | null;
+  /**
+   * Total
+   *
+   * Total units of work for the operation, when known.
+   */
+  total?: number | null;
+  /**
+   * Detail
+   *
+   * Operation-specific counters (e.g. observations_created, round, items_in_sub_batch).
+   */
+  detail?: {
+    [key: string]: number;
+  } | null;
+};
+
+/**
  * OperationResponse
  *
  * Response model for a single async operation.
@@ -2125,9 +2795,21 @@ export type OperationResponse = {
    */
   document_id?: string | null;
   /**
+   * Filename
+   *
+   * Original filename for file-conversion operations (file_convert_retain); null for other task types.
+   */
+  filename?: string | null;
+  /**
    * Created At
    */
   created_at: string;
+  /**
+   * Updated At
+   *
+   * When this operation's row last changed (claim, progress heartbeat, or completion).
+   */
+  updated_at?: string | null;
   /**
    * Status
    */
@@ -2136,6 +2818,22 @@ export type OperationResponse = {
    * Error Message
    */
   error_message: string | null;
+  /**
+   * Retry Count
+   *
+   * Number of times this operation has been retried after failure.
+   */
+  retry_count?: number | null;
+  /**
+   * Next Retry At
+   *
+   * When the worker will next attempt this operation. For a pending operation, a value in the future indicates the task is waiting rather than available for immediate pickup — for example, an extension may have raised DeferOperation to park the task until some backpressure window opens. Always null for completed tasks.
+   */
+  next_retry_at?: string | null;
+  /**
+   * Last-known progress snapshot for a running operation; null if none was recorded.
+   */
+  progress?: OperationProgress | null;
 };
 
 /**
@@ -2151,7 +2849,7 @@ export type OperationStatusResponse = {
   /**
    * Status
    */
-  status: "pending" | "completed" | "failed" | "not_found";
+  status: "pending" | "processing" | "completed" | "failed" | "cancelled" | "not_found";
   /**
    * Operation Type
    */
@@ -2172,6 +2870,22 @@ export type OperationStatusResponse = {
    * Error Message
    */
   error_message?: string | null;
+  /**
+   * Retry Count
+   *
+   * Number of times this operation has been retried after failure.
+   */
+  retry_count?: number | null;
+  /**
+   * Next Retry At
+   *
+   * When the worker will next attempt this operation. For a pending operation, a value in the future indicates the task is parked (e.g. by an extension raising DeferOperation) rather than awaiting immediate pickup.
+   */
+  next_retry_at?: string | null;
+  /**
+   * Last-known progress snapshot for a running operation; null if none was recorded.
+   */
+  progress?: OperationProgress | null;
   /**
    * Result Metadata
    *
@@ -2240,6 +2954,12 @@ export type RecallRequest = {
    * List of fact types to recall: 'world', 'experience', 'observation'. Defaults to world and experience if not specified.
    */
   types?: Array<string> | null;
+  /**
+   * Prefer Observations
+   *
+   * When recalling raw facts ('world'/'experience') together with 'observation', drop any raw fact that an observation in the results was consolidated from, so the observation supersedes it and you don't get duplicate content. The freed slots are backfilled with the next results, keeping the result count at the requested budget. Disabled by default; set to true to enable. No effect unless 'observation' and at least one raw type are both requested.
+   */
+  prefer_observations?: boolean;
   budget?: Budget;
   /**
    * Max Tokens
@@ -2252,7 +2972,7 @@ export type RecallRequest = {
   /**
    * Query Timestamp
    *
-   * ISO format date string (e.g., '2023-05-30T23:40:00')
+   * ISO format date string (e.g., '2023-05-30T23:40:00'). Used as the query-time anchor for relative temporal expressions and recency scoring.
    */
   query_timestamp?: string | null;
   /**
@@ -2262,23 +2982,25 @@ export type RecallRequest = {
   /**
    * Tags
    *
-   * Filter memories by tags. If not specified, all memories are returned.
+   * Filter memories by tags. If not specified, all memories are returned. Omitting tags (or passing []) together with tags_match='exact' filters to untagged/global observations only (the scope written by observation_scopes='shared').
    */
   tags?: Array<string> | null;
   /**
    * Tags Match
    *
-   * How to match tags: 'any' (OR, includes untagged), 'all' (AND, includes untagged), 'any_strict' (OR, excludes untagged), 'all_strict' (AND, excludes untagged).
+   * How to match tags: 'any' (OR, includes untagged), 'all' (AND, includes untagged), 'any_strict' (OR, excludes untagged), 'all_strict' (AND, excludes untagged), 'exact' (set-equality on the full scope, excludes untagged). With 'exact' and no tags (or []), the empty global scope is selected and only untagged memories match.
    */
-  tags_match?: "any" | "all" | "any_strict" | "all_strict";
+  tags_match?: "any" | "all" | "any_strict" | "all_strict" | "exact";
   /**
    * Tag Groups
    *
    * Compound tag filter using boolean groups. Groups in the list are AND-ed. Each group is a leaf {tags, match} or compound {and: [...]}, {or: [...]}, {not: ...}.
    */
-  tag_groups?: Array<
-    TagGroupLeaf | TagGroupAndInput | TagGroupOrInput | TagGroupNotInput
-  > | null;
+  tag_groups?: Array<TagGroupLeaf | TagGroupAndInput | TagGroupOrInput | TagGroupNotInput> | null;
+  /**
+   * Optional per-stage score floors (all inclusive, AND-ed). `semantic` and `keyword` are retrieval-level cutoffs pushed into the SQL arms (overriding the global similarity/BM25 minimums for this request); `reranker` and `final` are post-ranking filters on the scored results. Any field left unset imposes no floor; omitting `min_scores` entirely (the default) applies no score filtering. Use with care — the reranker's absolute scores are not calibrated across queries (a clearly-relevant match may score ~0.001 even though it is ranked first).
+   */
+  min_scores?: MinScores | null;
 };
 
 /**
@@ -2383,6 +3105,45 @@ export type RecallResult = {
    * Source Fact Ids
    */
   source_fact_ids?: Array<string> | null;
+  scores?: RecallScores | null;
+};
+
+/**
+ * RecallScores
+ *
+ * Per-result recall scores from different stages of the pipeline.
+ *
+ * ``final`` is the value results are ranked by. The others are diagnostic and
+ * can be filtered on via the recall ``min_scores`` request parameter. ``semantic``
+ * and ``keyword`` are the raw per-strategy retrieval scores (``None`` when that
+ * strategy did not surface this result); ``reranker`` is the cross-encoder's
+ * normalized relevance.
+ */
+export type RecallScores = {
+  /**
+   * Final
+   *
+   * Final ranking score (combined reranker + recency/temporal/proof boosts)
+   */
+  final: number;
+  /**
+   * Reranker
+   *
+   * Cross-encoder relevance, normalized 0-1. None when the reranker is a passthrough (rrf/interleave modes).
+   */
+  reranker?: number | null;
+  /**
+   * Semantic
+   *
+   * Vector cosine similarity (0-1). None if this result was not surfaced semantically.
+   */
+  semantic?: number | null;
+  /**
+   * Keyword
+   *
+   * Keyword/full-text (BM25) score (>= 0, unbounded). None if this result was not surfaced by keyword search.
+   */
+  keyword?: number | null;
 };
 
 /**
@@ -2593,15 +3354,13 @@ export type ReflectRequest = {
    *
    * How to match tags: 'any' (OR, includes untagged), 'all' (AND, includes untagged), 'any_strict' (OR, excludes untagged), 'all_strict' (AND, excludes untagged).
    */
-  tags_match?: "any" | "all" | "any_strict" | "all_strict";
+  tags_match?: "any" | "all" | "any_strict" | "all_strict" | "exact";
   /**
    * Tag Groups
    *
    * Compound tag filter using boolean groups. Groups in the list are AND-ed. Each group is a leaf {tags, match} or compound {and: [...]}, {or: [...]}, {not: ...}.
    */
-  tag_groups?: Array<
-    TagGroupLeaf | TagGroupAndInput | TagGroupOrInput | TagGroupNotInput
-  > | null;
+  tag_groups?: Array<TagGroupLeaf | TagGroupAndInput | TagGroupOrInput | TagGroupNotInput> | null;
   /**
    * Fact Types
    *
@@ -2716,6 +3475,26 @@ export type ReflectTrace = {
    * LLM calls made during reflection
    */
   llm_calls?: Array<ReflectLlmCall>;
+};
+
+/**
+ * ReprocessDocumentResponse
+ *
+ * Response model for reprocess document endpoint.
+ */
+export type ReprocessDocumentResponse = {
+  /**
+   * Success
+   */
+  success: boolean;
+  /**
+   * Operation Id
+   */
+  operation_id: string;
+  /**
+   * Items Count
+   */
+  items_count: number;
 };
 
 /**
@@ -2835,9 +3614,7 @@ export type TagGroupAndInput = {
   /**
    * And
    */
-  and: Array<
-    TagGroupLeaf | TagGroupAndInput | TagGroupOrInput | TagGroupNotInput
-  >;
+  and: Array<TagGroupLeaf | TagGroupAndInput | TagGroupOrInput | TagGroupNotInput>;
 };
 
 /**
@@ -2849,9 +3626,7 @@ export type TagGroupAndOutput = {
   /**
    * And
    */
-  and: Array<
-    TagGroupLeaf | TagGroupAndOutput | TagGroupOrOutput | TagGroupNotOutput
-  >;
+  and: Array<TagGroupLeaf | TagGroupAndOutput | TagGroupOrOutput | TagGroupNotOutput>;
 };
 
 /**
@@ -2867,7 +3642,7 @@ export type TagGroupLeaf = {
   /**
    * Match
    */
-  match?: "any" | "all" | "any_strict" | "all_strict";
+  match?: "any" | "all" | "any_strict" | "all_strict" | "exact";
 };
 
 /**
@@ -2903,9 +3678,7 @@ export type TagGroupOrInput = {
   /**
    * Or
    */
-  or: Array<
-    TagGroupLeaf | TagGroupAndInput | TagGroupOrInput | TagGroupNotInput
-  >;
+  or: Array<TagGroupLeaf | TagGroupAndInput | TagGroupOrInput | TagGroupNotInput>;
 };
 
 /**
@@ -2917,9 +3690,7 @@ export type TagGroupOrOutput = {
   /**
    * Or
    */
-  or: Array<
-    TagGroupLeaf | TagGroupAndOutput | TagGroupOrOutput | TagGroupNotOutput
-  >;
+  or: Array<TagGroupLeaf | TagGroupAndOutput | TagGroupOrOutput | TagGroupNotOutput>;
 };
 
 /**
@@ -2960,15 +3731,27 @@ export type TokenUsage = {
   /**
    * Output Tokens
    *
-   * Number of output/completion tokens generated
+   * Number of visible output/completion tokens generated (excludes reasoning/thoughts)
    */
   output_tokens?: number;
   /**
    * Total Tokens
    *
-   * Total tokens (input + output)
+   * Total tokens (input + output, excludes thoughts)
    */
   total_tokens?: number;
+  /**
+   * Cached Tokens
+   *
+   * Cached/cache-read prompt tokens, when reported by the provider
+   */
+  cached_tokens?: number;
+  /**
+   * Thoughts Tokens
+   *
+   * Reasoning/thinking tokens generated by the model. Billed at the output rate by some providers (e.g. Gemini 2.5+ family) but not surfaced in the visible response.
+   */
+  thoughts_tokens?: number;
 };
 
 /**
@@ -3056,6 +3839,67 @@ export type UpdateDocumentResponse = {
    * Success
    */
   success?: boolean;
+};
+
+/**
+ * UpdateMemoryRequest
+ *
+ * Request model for curating a single memory unit (edit / invalidate / revert).
+ *
+ * Provide ``text`` to correct the fact, and/or ``state`` to invalidate
+ * ('invalidated') or revert ('valid') it. ``reason`` is optional free text
+ * recorded on the memory. At least one of ``text`` or ``state`` must be set.
+ * Only world/experience facts can be curated; observations are derived.
+ */
+export type UpdateMemoryRequest = {
+  /**
+   * Text
+   *
+   * New fact text. Re-embeds the memory, drops its derived observations and links, and triggers re-consolidation.
+   */
+  text?: string | null;
+  /**
+   * Context
+   *
+   * New context for the fact. '' clears it; omit to leave unchanged.
+   */
+  context?: string | null;
+  /**
+   * Occurred Start
+   *
+   * New occurred-range start (ISO 8601). '' clears it; omit to leave unchanged.
+   */
+  occurred_start?: string | null;
+  /**
+   * Occurred End
+   *
+   * New occurred-range end (ISO 8601). '' clears it; omit to leave unchanged.
+   */
+  occurred_end?: string | null;
+  /**
+   * Fact Type
+   *
+   * Reclassify the fact: 'world' or 'experience'. Omit to leave unchanged.
+   */
+  fact_type?: string | null;
+  /**
+   * Entities
+   *
+   * Replace the fact's entities. Names are resolved/find-or-created the same way retain does; '[]' detaches all entities. Omit to leave unchanged.
+   */
+  entities?: Array<string> | null;
+  /**
+   * State
+   *
+   * Curation state: 'invalidated' to soft-retire the memory (excluded from recall/consolidation, links and derived observations pruned, moved to the archive) or 'valid' to revert. Reversible.
+   */
+  state?: string | null;
+  /**
+   * Reason
+   *
+   * Optional free-text reason recorded when invalidating.
+   */
+  reason?: string | null;
 };
 
 /**
@@ -3156,10 +4000,6 @@ export type ValidationError = {
   ctx?: {
     [key: string]: unknown;
   };
-  /**
-   * URL
-   */
-  url?: string;
 };
 
 /**
@@ -3426,6 +4266,14 @@ export type GetGraphData = {
      * Tags Match
      */
     tags_match?: string;
+    /**
+     * Document Id
+     */
+    document_id?: string | null;
+    /**
+     * Chunk Id
+     */
+    chunk_id?: string | null;
   };
   url: "/v1/default/banks/{bank_id}/graph";
 };
@@ -3476,6 +4324,14 @@ export type ListMemoriesData = {
      */
     consolidation_state?: string | null;
     /**
+     * State
+     */
+    state?: string | null;
+    /**
+     * Document Id
+     */
+    document_id?: string | null;
+    /**
      * Limit
      */
     limit?: number;
@@ -3503,8 +4359,45 @@ export type ListMemoriesResponses = {
   200: ListMemoryUnitsResponse;
 };
 
-export type ListMemoriesResponse =
-  ListMemoriesResponses[keyof ListMemoriesResponses];
+export type ListMemoriesResponse = ListMemoriesResponses[keyof ListMemoriesResponses];
+
+export type DryRunExtractMemoriesData = {
+  body: DryRunExtractRequest;
+  headers?: {
+    /**
+     * Authorization
+     */
+    authorization?: string | null;
+  };
+  path: {
+    /**
+     * Bank Id
+     */
+    bank_id: string;
+  };
+  query?: never;
+  url: "/v1/default/banks/{bank_id}/memories/dry-run-extract";
+};
+
+export type DryRunExtractMemoriesErrors = {
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError;
+};
+
+export type DryRunExtractMemoriesError =
+  DryRunExtractMemoriesErrors[keyof DryRunExtractMemoriesErrors];
+
+export type DryRunExtractMemoriesResponses = {
+  /**
+   * Successful Response
+   */
+  200: DryRunExtractionResult;
+};
+
+export type DryRunExtractMemoriesResponse =
+  DryRunExtractMemoriesResponses[keyof DryRunExtractMemoriesResponses];
 
 export type GetMemoryData = {
   body?: never;
@@ -3538,6 +4431,44 @@ export type GetMemoryErrors = {
 export type GetMemoryError = GetMemoryErrors[keyof GetMemoryErrors];
 
 export type GetMemoryResponses = {
+  /**
+   * Successful Response
+   */
+  200: unknown;
+};
+
+export type UpdateMemoryData = {
+  body: UpdateMemoryRequest;
+  headers?: {
+    /**
+     * Authorization
+     */
+    authorization?: string | null;
+  };
+  path: {
+    /**
+     * Bank Id
+     */
+    bank_id: string;
+    /**
+     * Memory Id
+     */
+    memory_id: string;
+  };
+  query?: never;
+  url: "/v1/default/banks/{bank_id}/memories/{memory_id}";
+};
+
+export type UpdateMemoryErrors = {
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError;
+};
+
+export type UpdateMemoryError = UpdateMemoryErrors[keyof UpdateMemoryErrors];
+
+export type UpdateMemoryResponses = {
   /**
    * Successful Response
    */
@@ -3608,8 +4539,7 @@ export type RecallMemoriesErrors = {
   422: HttpValidationError;
 };
 
-export type RecallMemoriesError =
-  RecallMemoriesErrors[keyof RecallMemoriesErrors];
+export type RecallMemoriesError = RecallMemoriesErrors[keyof RecallMemoriesErrors];
 
 export type RecallMemoriesResponses = {
   /**
@@ -3618,8 +4548,7 @@ export type RecallMemoriesResponses = {
   200: RecallResponse;
 };
 
-export type RecallMemoriesResponse =
-  RecallMemoriesResponses[keyof RecallMemoriesResponses];
+export type RecallMemoriesResponse = RecallMemoriesResponses[keyof RecallMemoriesResponses];
 
 export type ReflectData = {
   body: ReflectRequest;
@@ -3722,8 +4651,43 @@ export type GetAgentStatsResponses = {
   200: BankStatsResponse;
 };
 
-export type GetAgentStatsResponse =
-  GetAgentStatsResponses[keyof GetAgentStatsResponses];
+export type GetAgentStatsResponse = GetAgentStatsResponses[keyof GetAgentStatsResponses];
+
+export type TestBankLlmData = {
+  body?: never;
+  headers?: {
+    /**
+     * Authorization
+     */
+    authorization?: string | null;
+  };
+  path: {
+    /**
+     * Bank Id
+     */
+    bank_id: string;
+  };
+  query?: never;
+  url: "/v1/default/banks/{bank_id}/health/llm";
+};
+
+export type TestBankLlmErrors = {
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError;
+};
+
+export type TestBankLlmError = TestBankLlmErrors[keyof TestBankLlmErrors];
+
+export type TestBankLlmResponses = {
+  /**
+   * Successful Response
+   */
+  200: BankLlmHealthResponse;
+};
+
+export type TestBankLlmResponse = TestBankLlmResponses[keyof TestBankLlmResponses];
 
 export type GetMemoriesTimeseriesData = {
   body?: never;
@@ -3744,6 +4708,12 @@ export type GetMemoriesTimeseriesData = {
      * Period
      */
     period?: string;
+    /**
+     * Time Field
+     *
+     * Timestamp column to bucket on. `created_at` (default) = ingest time; `mentioned_at` / `occurred_start` = event time, useful for migrated corpora where ingest time is a single point and doesn't reflect the underlying knowledge timeline. Unknown values fall back to `created_at`.
+     */
+    time_field?: string;
   };
   url: "/v1/default/banks/{bank_id}/stats/memories-timeseries";
 };
@@ -3815,8 +4785,7 @@ export type ListEntitiesResponses = {
   200: EntityListResponse;
 };
 
-export type ListEntitiesResponse =
-  ListEntitiesResponses[keyof ListEntitiesResponses];
+export type ListEntitiesResponse = ListEntitiesResponses[keyof ListEntitiesResponses];
 
 export type GetEntityGraphData = {
   body?: never;
@@ -3856,8 +4825,7 @@ export type GetEntityGraphErrors = {
   422: HttpValidationError;
 };
 
-export type GetEntityGraphError =
-  GetEntityGraphErrors[keyof GetEntityGraphErrors];
+export type GetEntityGraphError = GetEntityGraphErrors[keyof GetEntityGraphErrors];
 
 export type GetEntityGraphResponses = {
   /**
@@ -3866,8 +4834,7 @@ export type GetEntityGraphResponses = {
   200: EntityGraphResponse;
 };
 
-export type GetEntityGraphResponse =
-  GetEntityGraphResponses[keyof GetEntityGraphResponses];
+export type GetEntityGraphResponse = GetEntityGraphResponses[keyof GetEntityGraphResponses];
 
 export type GetEntityData = {
   body?: never;
@@ -4003,8 +4970,7 @@ export type ListMentalModelsErrors = {
   422: HttpValidationError;
 };
 
-export type ListMentalModelsError =
-  ListMentalModelsErrors[keyof ListMentalModelsErrors];
+export type ListMentalModelsError = ListMentalModelsErrors[keyof ListMentalModelsErrors];
 
 export type ListMentalModelsResponses = {
   /**
@@ -4013,8 +4979,7 @@ export type ListMentalModelsResponses = {
   200: MentalModelListResponse;
 };
 
-export type ListMentalModelsResponse =
-  ListMentalModelsResponses[keyof ListMentalModelsResponses];
+export type ListMentalModelsResponse = ListMentalModelsResponses[keyof ListMentalModelsResponses];
 
 export type CreateMentalModelData = {
   body: CreateMentalModelRequest;
@@ -4041,8 +5006,7 @@ export type CreateMentalModelErrors = {
   422: HttpValidationError;
 };
 
-export type CreateMentalModelError =
-  CreateMentalModelErrors[keyof CreateMentalModelErrors];
+export type CreateMentalModelError = CreateMentalModelErrors[keyof CreateMentalModelErrors];
 
 export type CreateMentalModelResponses = {
   /**
@@ -4083,8 +5047,7 @@ export type DeleteMentalModelErrors = {
   422: HttpValidationError;
 };
 
-export type DeleteMentalModelError =
-  DeleteMentalModelErrors[keyof DeleteMentalModelErrors];
+export type DeleteMentalModelError = DeleteMentalModelErrors[keyof DeleteMentalModelErrors];
 
 export type DeleteMentalModelResponses = {
   /**
@@ -4129,8 +5092,7 @@ export type GetMentalModelErrors = {
   422: HttpValidationError;
 };
 
-export type GetMentalModelError =
-  GetMentalModelErrors[keyof GetMentalModelErrors];
+export type GetMentalModelError = GetMentalModelErrors[keyof GetMentalModelErrors];
 
 export type GetMentalModelResponses = {
   /**
@@ -4139,8 +5101,7 @@ export type GetMentalModelResponses = {
   200: MentalModelResponse;
 };
 
-export type GetMentalModelResponse =
-  GetMentalModelResponses[keyof GetMentalModelResponses];
+export type GetMentalModelResponse = GetMentalModelResponses[keyof GetMentalModelResponses];
 
 export type UpdateMentalModelData = {
   body: UpdateMentalModelRequest;
@@ -4171,8 +5132,7 @@ export type UpdateMentalModelErrors = {
   422: HttpValidationError;
 };
 
-export type UpdateMentalModelError =
-  UpdateMentalModelErrors[keyof UpdateMentalModelErrors];
+export type UpdateMentalModelError = UpdateMentalModelErrors[keyof UpdateMentalModelErrors];
 
 export type UpdateMentalModelResponses = {
   /**
@@ -4252,8 +5212,7 @@ export type RefreshMentalModelErrors = {
   422: HttpValidationError;
 };
 
-export type RefreshMentalModelError =
-  RefreshMentalModelErrors[keyof RefreshMentalModelErrors];
+export type RefreshMentalModelError = RefreshMentalModelErrors[keyof RefreshMentalModelErrors];
 
 export type RefreshMentalModelResponses = {
   /**
@@ -4264,6 +5223,46 @@ export type RefreshMentalModelResponses = {
 
 export type RefreshMentalModelResponse =
   RefreshMentalModelResponses[keyof RefreshMentalModelResponses];
+
+export type ClearMentalModelData = {
+  body?: never;
+  headers?: {
+    /**
+     * Authorization
+     */
+    authorization?: string | null;
+  };
+  path: {
+    /**
+     * Bank Id
+     */
+    bank_id: string;
+    /**
+     * Mental Model Id
+     */
+    mental_model_id: string;
+  };
+  query?: never;
+  url: "/v1/default/banks/{bank_id}/mental-models/{mental_model_id}/clear";
+};
+
+export type ClearMentalModelErrors = {
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError;
+};
+
+export type ClearMentalModelError = ClearMentalModelErrors[keyof ClearMentalModelErrors];
+
+export type ClearMentalModelResponses = {
+  /**
+   * Successful Response
+   */
+  200: MentalModelResponse;
+};
+
+export type ClearMentalModelResponse = ClearMentalModelResponses[keyof ClearMentalModelResponses];
 
 export type ListDirectivesData = {
   body?: never;
@@ -4317,8 +5316,7 @@ export type ListDirectivesErrors = {
   422: HttpValidationError;
 };
 
-export type ListDirectivesError =
-  ListDirectivesErrors[keyof ListDirectivesErrors];
+export type ListDirectivesError = ListDirectivesErrors[keyof ListDirectivesErrors];
 
 export type ListDirectivesResponses = {
   /**
@@ -4327,8 +5325,7 @@ export type ListDirectivesResponses = {
   200: DirectiveListResponse;
 };
 
-export type ListDirectivesResponse =
-  ListDirectivesResponses[keyof ListDirectivesResponses];
+export type ListDirectivesResponse = ListDirectivesResponses[keyof ListDirectivesResponses];
 
 export type CreateDirectiveData = {
   body: CreateDirectiveRequest;
@@ -4355,8 +5352,7 @@ export type CreateDirectiveErrors = {
   422: HttpValidationError;
 };
 
-export type CreateDirectiveError =
-  CreateDirectiveErrors[keyof CreateDirectiveErrors];
+export type CreateDirectiveError = CreateDirectiveErrors[keyof CreateDirectiveErrors];
 
 export type CreateDirectiveResponses = {
   /**
@@ -4365,8 +5361,7 @@ export type CreateDirectiveResponses = {
   200: DirectiveResponse;
 };
 
-export type CreateDirectiveResponse =
-  CreateDirectiveResponses[keyof CreateDirectiveResponses];
+export type CreateDirectiveResponse = CreateDirectiveResponses[keyof CreateDirectiveResponses];
 
 export type DeleteDirectiveData = {
   body?: never;
@@ -4397,8 +5392,7 @@ export type DeleteDirectiveErrors = {
   422: HttpValidationError;
 };
 
-export type DeleteDirectiveError =
-  DeleteDirectiveErrors[keyof DeleteDirectiveErrors];
+export type DeleteDirectiveError = DeleteDirectiveErrors[keyof DeleteDirectiveErrors];
 
 export type DeleteDirectiveResponses = {
   /**
@@ -4445,8 +5439,7 @@ export type GetDirectiveResponses = {
   200: DirectiveResponse;
 };
 
-export type GetDirectiveResponse =
-  GetDirectiveResponses[keyof GetDirectiveResponses];
+export type GetDirectiveResponse = GetDirectiveResponses[keyof GetDirectiveResponses];
 
 export type UpdateDirectiveData = {
   body: UpdateDirectiveRequest;
@@ -4477,8 +5470,7 @@ export type UpdateDirectiveErrors = {
   422: HttpValidationError;
 };
 
-export type UpdateDirectiveError =
-  UpdateDirectiveErrors[keyof UpdateDirectiveErrors];
+export type UpdateDirectiveError = UpdateDirectiveErrors[keyof UpdateDirectiveErrors];
 
 export type UpdateDirectiveResponses = {
   /**
@@ -4487,8 +5479,7 @@ export type UpdateDirectiveResponses = {
   200: DirectiveResponse;
 };
 
-export type UpdateDirectiveResponse =
-  UpdateDirectiveResponses[keyof UpdateDirectiveResponses];
+export type UpdateDirectiveResponse = UpdateDirectiveResponses[keyof UpdateDirectiveResponses];
 
 export type ListDocumentsData = {
   body?: never;
@@ -4551,8 +5542,102 @@ export type ListDocumentsResponses = {
   200: ListDocumentsResponse;
 };
 
-export type ListDocumentsResponse2 =
-  ListDocumentsResponses[keyof ListDocumentsResponses];
+export type ListDocumentsResponse2 = ListDocumentsResponses[keyof ListDocumentsResponses];
+
+export type ListDocumentChunksData = {
+  body?: never;
+  headers?: {
+    /**
+     * Authorization
+     */
+    authorization?: string | null;
+  };
+  path: {
+    /**
+     * Bank Id
+     */
+    bank_id: string;
+    /**
+     * Document Id
+     */
+    document_id: string;
+  };
+  query?: {
+    /**
+     * Limit
+     *
+     * Maximum number of chunks to return
+     */
+    limit?: number;
+    /**
+     * Offset
+     *
+     * Offset for pagination
+     */
+    offset?: number;
+  };
+  url: "/v1/default/banks/{bank_id}/documents/{document_id}/chunks";
+};
+
+export type ListDocumentChunksErrors = {
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError;
+};
+
+export type ListDocumentChunksError = ListDocumentChunksErrors[keyof ListDocumentChunksErrors];
+
+export type ListDocumentChunksResponses = {
+  /**
+   * Successful Response
+   */
+  200: ListChunksResponse;
+};
+
+export type ListDocumentChunksResponse =
+  ListDocumentChunksResponses[keyof ListDocumentChunksResponses];
+
+export type ReprocessDocumentData = {
+  body?: never;
+  headers?: {
+    /**
+     * Authorization
+     */
+    authorization?: string | null;
+  };
+  path: {
+    /**
+     * Bank Id
+     */
+    bank_id: string;
+    /**
+     * Document Id
+     */
+    document_id: string;
+  };
+  query?: never;
+  url: "/v1/default/banks/{bank_id}/documents/{document_id}/reprocess";
+};
+
+export type ReprocessDocumentErrors = {
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError;
+};
+
+export type ReprocessDocumentError = ReprocessDocumentErrors[keyof ReprocessDocumentErrors];
+
+export type ReprocessDocumentResponses = {
+  /**
+   * Successful Response
+   */
+  200: ReprocessDocumentResponse;
+};
+
+export type ReprocessDocumentResponse2 =
+  ReprocessDocumentResponses[keyof ReprocessDocumentResponses];
 
 export type DeleteDocumentData = {
   body?: never;
@@ -4583,8 +5668,7 @@ export type DeleteDocumentErrors = {
   422: HttpValidationError;
 };
 
-export type DeleteDocumentError =
-  DeleteDocumentErrors[keyof DeleteDocumentErrors];
+export type DeleteDocumentError = DeleteDocumentErrors[keyof DeleteDocumentErrors];
 
 export type DeleteDocumentResponses = {
   /**
@@ -4593,8 +5677,7 @@ export type DeleteDocumentResponses = {
   200: DeleteDocumentResponse;
 };
 
-export type DeleteDocumentResponse2 =
-  DeleteDocumentResponses[keyof DeleteDocumentResponses];
+export type DeleteDocumentResponse2 = DeleteDocumentResponses[keyof DeleteDocumentResponses];
 
 export type GetDocumentData = {
   body?: never;
@@ -4634,8 +5717,7 @@ export type GetDocumentResponses = {
   200: DocumentResponse;
 };
 
-export type GetDocumentResponse =
-  GetDocumentResponses[keyof GetDocumentResponses];
+export type GetDocumentResponse = GetDocumentResponses[keyof GetDocumentResponses];
 
 export type UpdateDocumentData = {
   body: UpdateDocumentRequest;
@@ -4666,8 +5748,7 @@ export type UpdateDocumentErrors = {
   422: HttpValidationError;
 };
 
-export type UpdateDocumentError =
-  UpdateDocumentErrors[keyof UpdateDocumentErrors];
+export type UpdateDocumentError = UpdateDocumentErrors[keyof UpdateDocumentErrors];
 
 export type UpdateDocumentResponses = {
   /**
@@ -4676,8 +5757,7 @@ export type UpdateDocumentResponses = {
   200: UpdateDocumentResponse;
 };
 
-export type UpdateDocumentResponse2 =
-  UpdateDocumentResponses[keyof UpdateDocumentResponses];
+export type UpdateDocumentResponse2 = UpdateDocumentResponses[keyof UpdateDocumentResponses];
 
 export type ListTagsData = {
   body?: never;
@@ -4700,6 +5780,12 @@ export type ListTagsData = {
      * Wildcard pattern to filter tags (e.g., 'user:*' for user:alice, '*-admin' for role-admin). Use '*' as wildcard. Case-insensitive.
      */
     q?: string | null;
+    /**
+     * Source
+     *
+     * Where to read tags from: 'memories' (memory_units, default) or 'mental_models'.
+     */
+    source?: "memories" | "mental_models";
     /**
      * Limit
      *
@@ -4788,7 +5874,7 @@ export type ListOperationsData = {
     /**
      * Status
      *
-     * Filter by status: pending, completed, or failed
+     * Filter by status: pending, processing, completed, failed, or cancelled
      */
     status?: string | null;
     /**
@@ -4809,6 +5895,12 @@ export type ListOperationsData = {
      * Number of operations to skip
      */
     offset?: number;
+    /**
+     * Exclude Parents
+     *
+     * Exclude parent batch operations from results
+     */
+    exclude_parents?: boolean;
   };
   url: "/v1/default/banks/{bank_id}/operations";
 };
@@ -4820,8 +5912,7 @@ export type ListOperationsErrors = {
   422: HttpValidationError;
 };
 
-export type ListOperationsError =
-  ListOperationsErrors[keyof ListOperationsErrors];
+export type ListOperationsError = ListOperationsErrors[keyof ListOperationsErrors];
 
 export type ListOperationsResponses = {
   /**
@@ -4830,8 +5921,7 @@ export type ListOperationsResponses = {
   200: OperationsListResponse;
 };
 
-export type ListOperationsResponse =
-  ListOperationsResponses[keyof ListOperationsResponses];
+export type ListOperationsResponse = ListOperationsResponses[keyof ListOperationsResponses];
 
 export type CancelOperationData = {
   body?: never;
@@ -4862,8 +5952,7 @@ export type CancelOperationErrors = {
   422: HttpValidationError;
 };
 
-export type CancelOperationError =
-  CancelOperationErrors[keyof CancelOperationErrors];
+export type CancelOperationError = CancelOperationErrors[keyof CancelOperationErrors];
 
 export type CancelOperationResponses = {
   /**
@@ -4872,8 +5961,7 @@ export type CancelOperationResponses = {
   200: CancelOperationResponse;
 };
 
-export type CancelOperationResponse2 =
-  CancelOperationResponses[keyof CancelOperationResponses];
+export type CancelOperationResponse2 = CancelOperationResponses[keyof CancelOperationResponses];
 
 export type GetOperationStatusData = {
   body?: never;
@@ -4911,8 +5999,7 @@ export type GetOperationStatusErrors = {
   422: HttpValidationError;
 };
 
-export type GetOperationStatusError =
-  GetOperationStatusErrors[keyof GetOperationStatusErrors];
+export type GetOperationStatusError = GetOperationStatusErrors[keyof GetOperationStatusErrors];
 
 export type GetOperationStatusResponses = {
   /**
@@ -4953,8 +6040,7 @@ export type RetryOperationErrors = {
   422: HttpValidationError;
 };
 
-export type RetryOperationError =
-  RetryOperationErrors[keyof RetryOperationErrors];
+export type RetryOperationError = RetryOperationErrors[keyof RetryOperationErrors];
 
 export type RetryOperationResponses = {
   /**
@@ -4963,8 +6049,7 @@ export type RetryOperationResponses = {
   200: RetryOperationResponse;
 };
 
-export type RetryOperationResponse2 =
-  RetryOperationResponses[keyof RetryOperationResponses];
+export type RetryOperationResponse2 = RetryOperationResponses[keyof RetryOperationResponses];
 
 export type GetBankProfileData = {
   body?: never;
@@ -4991,8 +6076,7 @@ export type GetBankProfileErrors = {
   422: HttpValidationError;
 };
 
-export type GetBankProfileError =
-  GetBankProfileErrors[keyof GetBankProfileErrors];
+export type GetBankProfileError = GetBankProfileErrors[keyof GetBankProfileErrors];
 
 export type GetBankProfileResponses = {
   /**
@@ -5001,8 +6085,7 @@ export type GetBankProfileResponses = {
   200: BankProfileResponse;
 };
 
-export type GetBankProfileResponse =
-  GetBankProfileResponses[keyof GetBankProfileResponses];
+export type GetBankProfileResponse = GetBankProfileResponses[keyof GetBankProfileResponses];
 
 export type UpdateBankDispositionData = {
   body: UpdateDispositionRequest;
@@ -5067,8 +6150,7 @@ export type AddBankBackgroundErrors = {
   422: HttpValidationError;
 };
 
-export type AddBankBackgroundError =
-  AddBankBackgroundErrors[keyof AddBankBackgroundErrors];
+export type AddBankBackgroundError = AddBankBackgroundErrors[keyof AddBankBackgroundErrors];
 
 export type AddBankBackgroundResponses = {
   /**
@@ -5177,8 +6259,7 @@ export type CreateOrUpdateBankErrors = {
   422: HttpValidationError;
 };
 
-export type CreateOrUpdateBankError =
-  CreateOrUpdateBankErrors[keyof CreateOrUpdateBankErrors];
+export type CreateOrUpdateBankError = CreateOrUpdateBankErrors[keyof CreateOrUpdateBankErrors];
 
 export type CreateOrUpdateBankResponses = {
   /**
@@ -5222,8 +6303,7 @@ export type ImportBankTemplateErrors = {
   422: HttpValidationError;
 };
 
-export type ImportBankTemplateError =
-  ImportBankTemplateErrors[keyof ImportBankTemplateErrors];
+export type ImportBankTemplateError = ImportBankTemplateErrors[keyof ImportBankTemplateErrors];
 
 export type ImportBankTemplateResponses = {
   /**
@@ -5260,8 +6340,7 @@ export type ExportBankTemplateErrors = {
   422: HttpValidationError;
 };
 
-export type ExportBankTemplateError =
-  ExportBankTemplateErrors[keyof ExportBankTemplateErrors];
+export type ExportBankTemplateError = ExportBankTemplateErrors[keyof ExportBankTemplateErrors];
 
 export type ExportBankTemplateResponses = {
   /**
@@ -5272,6 +6351,96 @@ export type ExportBankTemplateResponses = {
 
 export type ExportBankTemplateResponse =
   ExportBankTemplateResponses[keyof ExportBankTemplateResponses];
+
+export type ExportDocumentsData = {
+  body?: never;
+  headers?: {
+    /**
+     * Authorization
+     */
+    authorization?: string | null;
+  };
+  path: {
+    /**
+     * Bank Id
+     */
+    bank_id: string;
+  };
+  query?: {
+    /**
+     * Document Id
+     *
+     * Document id(s) to export; omit for all
+     */
+    document_id?: Array<string> | null;
+    /**
+     * Include Observations
+     *
+     * Also export consolidated observations (restored on import)
+     */
+    include_observations?: boolean;
+  };
+  url: "/v1/default/banks/{bank_id}/document-transfer";
+};
+
+export type ExportDocumentsErrors = {
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError;
+};
+
+export type ExportDocumentsError = ExportDocumentsErrors[keyof ExportDocumentsErrors];
+
+export type ExportDocumentsResponses = {
+  /**
+   * Transfer archive
+   */
+  200: unknown;
+};
+
+export type ImportDocumentsData = {
+  body: BodyImportDocuments;
+  headers?: {
+    /**
+     * Authorization
+     */
+    authorization?: string | null;
+  };
+  path: {
+    /**
+     * Bank Id
+     */
+    bank_id: string;
+  };
+  query?: {
+    /**
+     * On Conflict
+     *
+     * skip | replace | new-id
+     */
+    on_conflict?: string;
+  };
+  url: "/v1/default/banks/{bank_id}/document-transfer";
+};
+
+export type ImportDocumentsErrors = {
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError;
+};
+
+export type ImportDocumentsError = ImportDocumentsErrors[keyof ImportDocumentsErrors];
+
+export type ImportDocumentsResponses = {
+  /**
+   * Successful Response
+   */
+  202: DocumentImportSubmitResponse;
+};
+
+export type ImportDocumentsResponse = ImportDocumentsResponses[keyof ImportDocumentsResponses];
 
 export type GetBankTemplateSchemaData = {
   body?: never;
@@ -5312,8 +6481,7 @@ export type ClearObservationsErrors = {
   422: HttpValidationError;
 };
 
-export type ClearObservationsError =
-  ClearObservationsErrors[keyof ClearObservationsErrors];
+export type ClearObservationsError = ClearObservationsErrors[keyof ClearObservationsErrors];
 
 export type ClearObservationsResponses = {
   /**
@@ -5324,6 +6492,44 @@ export type ClearObservationsResponses = {
 
 export type ClearObservationsResponse =
   ClearObservationsResponses[keyof ClearObservationsResponses];
+
+export type ListObservationScopesData = {
+  body?: never;
+  headers?: {
+    /**
+     * Authorization
+     */
+    authorization?: string | null;
+  };
+  path: {
+    /**
+     * Bank Id
+     */
+    bank_id: string;
+  };
+  query?: never;
+  url: "/v1/default/banks/{bank_id}/observations/scopes";
+};
+
+export type ListObservationScopesErrors = {
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError;
+};
+
+export type ListObservationScopesError =
+  ListObservationScopesErrors[keyof ListObservationScopesErrors];
+
+export type ListObservationScopesResponses = {
+  /**
+   * Successful Response
+   */
+  200: ObservationScopesResponse;
+};
+
+export type ListObservationScopesResponse =
+  ListObservationScopesResponses[keyof ListObservationScopesResponses];
 
 export type RecoverConsolidationData = {
   body?: never;
@@ -5430,8 +6636,7 @@ export type ResetBankConfigErrors = {
   422: HttpValidationError;
 };
 
-export type ResetBankConfigError =
-  ResetBankConfigErrors[keyof ResetBankConfigErrors];
+export type ResetBankConfigError = ResetBankConfigErrors[keyof ResetBankConfigErrors];
 
 export type ResetBankConfigResponses = {
   /**
@@ -5440,8 +6645,7 @@ export type ResetBankConfigResponses = {
   200: BankConfigResponse;
 };
 
-export type ResetBankConfigResponse =
-  ResetBankConfigResponses[keyof ResetBankConfigResponses];
+export type ResetBankConfigResponse = ResetBankConfigResponses[keyof ResetBankConfigResponses];
 
 export type GetBankConfigData = {
   body?: never;
@@ -5477,8 +6681,7 @@ export type GetBankConfigResponses = {
   200: BankConfigResponse;
 };
 
-export type GetBankConfigResponse =
-  GetBankConfigResponses[keyof GetBankConfigResponses];
+export type GetBankConfigResponse = GetBankConfigResponses[keyof GetBankConfigResponses];
 
 export type UpdateBankConfigData = {
   body: BankConfigUpdate;
@@ -5505,8 +6708,7 @@ export type UpdateBankConfigErrors = {
   422: HttpValidationError;
 };
 
-export type UpdateBankConfigError =
-  UpdateBankConfigErrors[keyof UpdateBankConfigErrors];
+export type UpdateBankConfigError = UpdateBankConfigErrors[keyof UpdateBankConfigErrors];
 
 export type UpdateBankConfigResponses = {
   /**
@@ -5515,11 +6717,13 @@ export type UpdateBankConfigResponses = {
   200: BankConfigResponse;
 };
 
-export type UpdateBankConfigResponse =
-  UpdateBankConfigResponses[keyof UpdateBankConfigResponses];
+export type UpdateBankConfigResponse = UpdateBankConfigResponses[keyof UpdateBankConfigResponses];
 
 export type TriggerConsolidationData = {
-  body?: never;
+  /**
+   * Request
+   */
+  body?: ConsolidationRequest | null;
   headers?: {
     /**
      * Authorization
@@ -5590,8 +6794,7 @@ export type ListWebhooksResponses = {
   200: WebhookListResponse;
 };
 
-export type ListWebhooksResponse =
-  ListWebhooksResponses[keyof ListWebhooksResponses];
+export type ListWebhooksResponse = ListWebhooksResponses[keyof ListWebhooksResponses];
 
 export type CreateWebhookData = {
   body: CreateWebhookRequest;
@@ -5627,8 +6830,7 @@ export type CreateWebhookResponses = {
   201: WebhookResponse;
 };
 
-export type CreateWebhookResponse =
-  CreateWebhookResponses[keyof CreateWebhookResponses];
+export type CreateWebhookResponse = CreateWebhookResponses[keyof CreateWebhookResponses];
 
 export type DeleteWebhookData = {
   body?: never;
@@ -5668,8 +6870,7 @@ export type DeleteWebhookResponses = {
   200: DeleteResponse;
 };
 
-export type DeleteWebhookResponse =
-  DeleteWebhookResponses[keyof DeleteWebhookResponses];
+export type DeleteWebhookResponse = DeleteWebhookResponses[keyof DeleteWebhookResponses];
 
 export type UpdateWebhookData = {
   body: UpdateWebhookRequest;
@@ -5709,8 +6910,7 @@ export type UpdateWebhookResponses = {
   200: WebhookResponse;
 };
 
-export type UpdateWebhookResponse =
-  UpdateWebhookResponses[keyof UpdateWebhookResponses];
+export type UpdateWebhookResponse = UpdateWebhookResponses[keyof UpdateWebhookResponses];
 
 export type ListWebhookDeliveriesData = {
   body?: never;
@@ -5785,7 +6985,7 @@ export type ClearBankMemoriesData = {
     /**
      * Type
      *
-     * Optional fact type filter (world, experience, opinion)
+     * Optional fact type filter (world, experience, observation)
      */
     type?: string | null;
   };
@@ -5799,8 +6999,7 @@ export type ClearBankMemoriesErrors = {
   422: HttpValidationError;
 };
 
-export type ClearBankMemoriesError =
-  ClearBankMemoriesErrors[keyof ClearBankMemoriesErrors];
+export type ClearBankMemoriesError = ClearBankMemoriesErrors[keyof ClearBankMemoriesErrors];
 
 export type ClearBankMemoriesResponses = {
   /**
@@ -5837,8 +7036,7 @@ export type RetainMemoriesErrors = {
   422: HttpValidationError;
 };
 
-export type RetainMemoriesError =
-  RetainMemoriesErrors[keyof RetainMemoriesErrors];
+export type RetainMemoriesError = RetainMemoriesErrors[keyof RetainMemoriesErrors];
 
 export type RetainMemoriesResponses = {
   /**
@@ -5847,8 +7045,7 @@ export type RetainMemoriesResponses = {
   200: RetainResponse;
 };
 
-export type RetainMemoriesResponse =
-  RetainMemoriesResponses[keyof RetainMemoriesResponses];
+export type RetainMemoriesResponse = RetainMemoriesResponses[keyof RetainMemoriesResponses];
 
 export type FileRetainData = {
   body: BodyFileRetain;
@@ -5884,8 +7081,7 @@ export type FileRetainResponses = {
   200: FileRetainResponse;
 };
 
-export type FileRetainResponse2 =
-  FileRetainResponses[keyof FileRetainResponses];
+export type FileRetainResponse2 = FileRetainResponses[keyof FileRetainResponses];
 
 export type ListAuditLogsData = {
   body?: never;
@@ -5958,8 +7154,7 @@ export type ListAuditLogsResponses = {
   200: AuditLogListResponse;
 };
 
-export type ListAuditLogsResponse =
-  ListAuditLogsResponses[keyof ListAuditLogsResponses];
+export type ListAuditLogsResponse = ListAuditLogsResponses[keyof ListAuditLogsResponses];
 
 export type AuditLogStatsData = {
   body?: never;
@@ -6008,5 +7203,162 @@ export type AuditLogStatsResponses = {
   200: AuditLogStatsResponse;
 };
 
-export type AuditLogStatsResponse2 =
-  AuditLogStatsResponses[keyof AuditLogStatsResponses];
+export type AuditLogStatsResponse2 = AuditLogStatsResponses[keyof AuditLogStatsResponses];
+
+export type ListLlmRequestsData = {
+  body?: never;
+  headers?: {
+    /**
+     * Authorization
+     */
+    authorization?: string | null;
+  };
+  path: {
+    /**
+     * Bank Id
+     */
+    bank_id: string;
+  };
+  query?: {
+    /**
+     * Status
+     *
+     * Filter by status (success, error)
+     */
+    status?: string | null;
+    /**
+     * Operation
+     *
+     * Filter by operation (retain, reflect, consolidation)
+     */
+    operation?: string | null;
+    /**
+     * Scope
+     *
+     * Filter by call scope
+     */
+    scope?: string | null;
+    /**
+     * Provider
+     *
+     * Filter by LLM provider
+     */
+    provider?: string | null;
+    /**
+     * Trace Id
+     *
+     * Filter to one operation run (all LLM calls sharing a trace)
+     */
+    trace_id?: string | null;
+    /**
+     * Document Id
+     *
+     * Filter to LLM calls that processed a given document
+     */
+    document_id?: string | null;
+    /**
+     * Memory Id
+     *
+     * Filter to the operation run(s) that produced or consumed a given memory_unit
+     */
+    memory_id?: string | null;
+    /**
+     * Group
+     *
+     * Paginate by operation run (trace) instead of by call; returns whole runs
+     */
+    group?: boolean;
+    /**
+     * Start Date
+     *
+     * Filter from this ISO datetime (inclusive)
+     */
+    start_date?: string | null;
+    /**
+     * End Date
+     *
+     * Filter until this ISO datetime (exclusive)
+     */
+    end_date?: string | null;
+    /**
+     * Limit
+     *
+     * Max items to return
+     */
+    limit?: number;
+    /**
+     * Offset
+     *
+     * Offset for pagination
+     */
+    offset?: number;
+  };
+  url: "/v1/default/banks/{bank_id}/llm-requests";
+};
+
+export type ListLlmRequestsErrors = {
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError;
+};
+
+export type ListLlmRequestsError = ListLlmRequestsErrors[keyof ListLlmRequestsErrors];
+
+export type ListLlmRequestsResponses = {
+  /**
+   * Successful Response
+   */
+  200: LlmRequestListResponse;
+};
+
+export type ListLlmRequestsResponse = ListLlmRequestsResponses[keyof ListLlmRequestsResponses];
+
+export type LlmRequestStatsData = {
+  body?: never;
+  headers?: {
+    /**
+     * Authorization
+     */
+    authorization?: string | null;
+  };
+  path: {
+    /**
+     * Bank Id
+     */
+    bank_id: string;
+  };
+  query?: {
+    /**
+     * Operation
+     *
+     * Filter by operation
+     */
+    operation?: string | null;
+    /**
+     * Period
+     *
+     * Time period: 1d, 7d, or 30d
+     */
+    period?: string;
+  };
+  url: "/v1/default/banks/{bank_id}/llm-requests/stats";
+};
+
+export type LlmRequestStatsErrors = {
+  /**
+   * Validation Error
+   */
+  422: HttpValidationError;
+};
+
+export type LlmRequestStatsError = LlmRequestStatsErrors[keyof LlmRequestStatsErrors];
+
+export type LlmRequestStatsResponses = {
+  /**
+   * Successful Response
+   */
+  200: LlmRequestStatsResponse;
+};
+
+export type LlmRequestStatsResponse2 = LlmRequestStatsResponses[keyof LlmRequestStatsResponses];

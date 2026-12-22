@@ -9,6 +9,7 @@ Verifies that when HINDSIGHT_API_LLM_PROVIDER=none:
 - NoneLLM.call() raises LLMNotAvailableError
 """
 
+import asyncio
 import os
 from datetime import datetime, timezone
 
@@ -130,6 +131,41 @@ async def test_retain_works_with_none_provider(none_memory, request_context):
 
 
 @pytest.mark.asyncio
+async def test_async_batch_retain_tracks_all_document_ids_with_none_provider(none_memory, request_context):
+    """Async batch retain should materialize every distinct per-item document_id."""
+    bank_id = f"test_none_async_batch_docs_{datetime.now(timezone.utc).timestamp()}"
+    contents = [
+        {"content": "Alpha document content for async batch retain.", "document_id": "doc-alpha"},
+        {"content": "Beta document content for async batch retain.", "document_id": "doc-beta"},
+    ]
+
+    result = await none_memory.submit_async_retain(
+        bank_id=bank_id,
+        contents=contents,
+        request_context=request_context,
+    )
+
+    # Poll until the async operation completes; SyncTaskBackend executes inline
+    # but extra iterations absorb DB commit latency under load.
+    for _ in range(100):
+        status = await none_memory.get_operation_status(
+            bank_id=bank_id,
+            operation_id=result["operation_id"],
+            request_context=request_context,
+        )
+        if status["status"] in ("completed", "failed"):
+            break
+        await asyncio.sleep(0.1)
+    assert status["status"] == "completed", status
+
+    alpha = await none_memory.get_document("doc-alpha", bank_id, request_context=request_context)
+    beta = await none_memory.get_document("doc-beta", bank_id, request_context=request_context)
+
+    assert alpha["memory_unit_count"] > 0
+    assert beta["memory_unit_count"] > 0
+
+
+@pytest.mark.asyncio
 async def test_recall_works_with_none_provider(none_memory, request_context):
     """Recall should work with provider=none (uses embeddings, not LLM)."""
     bank_id = f"test_none_recall_{datetime.now(timezone.utc).timestamp()}"
@@ -211,6 +247,21 @@ async def test_http_retain_works(none_api_client):
         json={"items": [{"content": "Hello world", "context": "test"}]},
     )
     assert response.status_code == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("content", ["", "   \n\t"])
+async def test_http_retain_rejects_blank_content(none_api_client, content):
+    """Retain endpoint should reject empty or whitespace-only content."""
+    bank_id = f"test_none_http_retain_blank_{datetime.now(timezone.utc).timestamp()}"
+
+    response = await none_api_client.post(
+        f"/v1/default/banks/{bank_id}/memories",
+        json={"items": [{"content": content, "context": "test"}]},
+    )
+
+    assert response.status_code == 422
+    assert "content cannot be empty" in str(response.json()["detail"])
 
 
 @pytest.mark.asyncio

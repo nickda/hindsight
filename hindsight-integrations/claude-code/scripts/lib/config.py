@@ -13,7 +13,7 @@ DEFAULTS = {
     "autoRecall": True,
     "recallBudget": "mid",
     "recallMaxTokens": 1024,
-    "recallTypes": ["world", "experience"],
+    "recallTypes": ["observation"],
     "recallContextTurns": 1,
     "recallMaxQueryChars": 800,
     "recallRoles": ["user", "assistant"],
@@ -28,10 +28,11 @@ DEFAULTS = {
     "retainRoles": ["user", "assistant"],
     "retainEveryNTurns": 10,
     "retainOverlapTurns": 2,
-    "retainToolCalls": True,
+    "retainToolCalls": False,
     "retainContext": "claude-code",
     "retainTags": [],
     "retainMetadata": {},
+    "recallAdditionalBanks": [],
     # Connection
     "hindsightApiUrl": None,
     "hindsightApiToken": None,
@@ -39,6 +40,7 @@ DEFAULTS = {
     "daemonIdleTimeout": 0,
     "embedVersion": "latest",
     "embedPackagePath": None,
+    "requestTimeoutSeconds": None,
     # Bank
     "bankId": None,
     "bankIdPrefix": "",
@@ -47,11 +49,14 @@ DEFAULTS = {
     "bankMission": "",
     "retainMission": None,
     "agentName": "claude-code",
+    "resolveWorktrees": True,
+    "directoryBankMap": {},
     # LLM (for daemon mode)
     "llmProvider": None,
     "llmModel": None,
     "llmApiKeyEnv": None,
     # Misc
+    "enableKnowledgeTools": True,
     "debug": False,
 }
 
@@ -70,6 +75,7 @@ ENV_OVERRIDES = {
     "HINDSIGHT_RECALL_CONTEXT_TURNS": ("recallContextTurns", int),
     "HINDSIGHT_API_PORT": ("apiPort", int),
     "HINDSIGHT_DAEMON_IDLE_TIMEOUT": ("daemonIdleTimeout", int),
+    "HINDSIGHT_REQUEST_TIMEOUT_SECONDS": ("requestTimeoutSeconds", int),
     "HINDSIGHT_EMBED_VERSION": ("embedVersion", str),
     "HINDSIGHT_EMBED_PACKAGE_PATH": ("embedPackagePath", str),
     "HINDSIGHT_DYNAMIC_BANK_ID": ("dynamicBankId", bool),

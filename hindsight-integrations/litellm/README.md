@@ -171,7 +171,7 @@ hindsight_litellm.set_defaults(
 
     # Optional - Memory retrieval
     budget="mid",                  # Budget level: "low", "mid", "high"
-    fact_types=["world", "opinion"],  # Filter fact types to retrieve
+    fact_types=["world", "observation"],  # Filter fact types to retrieve
     max_memories=10,               # Maximum memories to inject (None = unlimited)
     max_memory_tokens=4096,        # Maximum tokens for memory context
     include_entities=True,         # Include entity observations in recall
@@ -255,7 +255,7 @@ messages = [{"role": "user", "content": "Hello!"}]
 hindsight_litellm.completion(model="gpt-4o", messages=messages, hindsight_query="greeting")
 
 # Anthropic
-hindsight_litellm.completion(model="claude-3-5-sonnet-20241022", messages=messages, hindsight_query="greeting")
+hindsight_litellm.completion(model="claude-sonnet-4-20250514", messages=messages, hindsight_query="greeting")
 
 # Groq
 hindsight_litellm.completion(model="groq/llama-3.1-70b-versatile", messages=messages, hindsight_query="greeting")
@@ -287,7 +287,7 @@ for m in memories:
 
 # Output:
 # - [world] User is building a FastAPI project
-# - [opinion] User prefers Python over JavaScript
+# - [observation] User prefers Python over JavaScript
 ```
 
 ### Reflect - Get synthesized context
@@ -390,7 +390,7 @@ wrapped = wrap_anthropic(
 )
 
 response = wrapped.messages.create(
-    model="claude-3-5-sonnet-20241022",
+    model="claude-sonnet-4-20250514",
     max_tokens=1024,
     messages=[{"role": "user", "content": "Hello!"}]
 )
@@ -510,7 +510,7 @@ cleanup()
 ## Requirements
 
 - Python >= 3.10
-- litellm >= 1.40.0
+- litellm >= 1.83.0
 - A running Hindsight API server
 
 ## License

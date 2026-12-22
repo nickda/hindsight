@@ -14,12 +14,6 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 
-from hindsight_api.config import (
-    ENV_EMBEDDINGS_LITELLM_SDK_API_KEY,
-    ENV_EMBEDDINGS_LITELLM_SDK_MODEL,
-    ENV_EMBEDDINGS_PROVIDER,
-    HindsightConfig,
-)
 from hindsight_api.engine.embeddings import LiteLLMSDKEmbeddings, create_embeddings_from_env
 
 
@@ -63,7 +57,10 @@ class TestLiteLLMSDKEmbeddings:
 
     async def test_initialization_success(self, mock_litellm):
         """Test successful initialization."""
-        with patch("builtins.__import__", side_effect=lambda name, *args: mock_litellm if name == "litellm" else __import__(name, *args)):
+        with patch(
+            "builtins.__import__",
+            side_effect=lambda name, *args: mock_litellm if name == "litellm" else __import__(name, *args),
+        ):
             emb = LiteLLMSDKEmbeddings(
                 api_key="test_key",
                 model="cohere/embed-english-v3.0",
@@ -88,8 +85,47 @@ class TestLiteLLMSDKEmbeddings:
                 encoding_format="float",
             )
 
+    async def test_initialization_without_api_key(self, mock_litellm):
+        """Test initialization without api_key (e.g. AWS Bedrock with IAM auth)."""
+        with patch(
+            "builtins.__import__",
+            side_effect=lambda name, *args: mock_litellm if name == "litellm" else __import__(name, *args),
+        ):
+            emb = LiteLLMSDKEmbeddings(
+                model="bedrock/amazon.titan-embed-text-v2:0",
+                batch_size=100,
+                timeout=60.0,
+            )
+
+            await emb.initialize()
+
+            assert emb._litellm is not None
+            assert emb._dimension == 768
+
+            call_kwargs = mock_litellm.aembedding.call_args.kwargs
+            assert "api_key" not in call_kwargs
+
+    async def test_encode_without_api_key(self, mock_litellm):
+        """Test encode omits api_key when not set (IAM/ambient credentials)."""
+        emb = LiteLLMSDKEmbeddings(
+            model="bedrock/amazon.titan-embed-text-v2:0",
+        )
+        emb._litellm = mock_litellm
+        emb._dimension = 768
+
+        mock_litellm.embedding.return_value.data = [
+            {"embedding": [0.5] * 768, "index": 0},
+        ]
+
+        result = emb.encode(["Hello world"])
+
+        assert len(result) == 1
+        call_kwargs = mock_litellm.embedding.call_args.kwargs
+        assert "api_key" not in call_kwargs
+
     async def test_initialization_missing_package(self):
         """Test initialization fails gracefully when litellm is not installed."""
+
         def mock_import(name, *args):
             if name == "litellm":
                 raise ImportError("No module named 'litellm'")
@@ -179,9 +215,7 @@ class TestLiteLLMSDKEmbeddings:
         # Mock responses for each batch
         def mock_embedding_side_effect(model, input, **kwargs):
             mock_response = MagicMock()
-            mock_response.data = [
-                {"embedding": [float(i)] * 768, "index": i} for i in range(len(input))
-            ]
+            mock_response.data = [{"embedding": [float(i)] * 768, "index": i} for i in range(len(input))]
             return mock_response
 
         mock_litellm.embedding.side_effect = mock_embedding_side_effect
@@ -250,7 +284,10 @@ class TestLiteLLMSDKEmbeddings:
 
     async def test_custom_api_base(self, mock_litellm):
         """Test custom API base URL is passed to embedding calls."""
-        with patch("builtins.__import__", side_effect=lambda name, *args: mock_litellm if name == "litellm" else __import__(name, *args)):
+        with patch(
+            "builtins.__import__",
+            side_effect=lambda name, *args: mock_litellm if name == "litellm" else __import__(name, *args),
+        ):
             emb = LiteLLMSDKEmbeddings(
                 api_key="test_key",
                 model="cohere/embed-english-v3.0",
@@ -292,12 +329,39 @@ class TestLiteLLMSDKEmbeddings:
 
             init_call_args = mock_litellm.aembedding.call_args
             assert init_call_args.kwargs["dimensions"] == 768
+            assert "allowed_openai_params" not in init_call_args.kwargs
 
             mock_litellm.embedding.return_value.data = [{"embedding": [0.1] * 768, "index": 0}]
             emb.encode(["test"])
 
             encode_call_args = mock_litellm.embedding.call_args
             assert encode_call_args.kwargs["dimensions"] == 768
+            assert "allowed_openai_params" not in encode_call_args.kwargs
+
+    async def test_openai_output_dimensions_allows_litellm_dimensions_param(self, mock_litellm):
+        """OpenAI-compatible custom models need LiteLLM's explicit dimensions allow-list."""
+        with patch(
+            "builtins.__import__",
+            side_effect=lambda name, *args: mock_litellm if name == "litellm" else __import__(name, *args),
+        ):
+            emb = LiteLLMSDKEmbeddings(
+                api_key="test_key",
+                model="openai/Qwen3-Embedding-4B-4bit-DWQ",
+                api_base="https://custom.api.com",
+                output_dimensions=2000,
+            )
+            await emb.initialize()
+
+            init_call_args = mock_litellm.aembedding.call_args
+            assert init_call_args.kwargs["dimensions"] == 2000
+            assert init_call_args.kwargs["allowed_openai_params"] == ["dimensions"]
+
+            mock_litellm.embedding.return_value.data = [{"embedding": [0.1] * 2000, "index": 0}]
+            emb.encode(["test"])
+
+            encode_call_args = mock_litellm.embedding.call_args
+            assert encode_call_args.kwargs["dimensions"] == 2000
+            assert encode_call_args.kwargs["allowed_openai_params"] == ["dimensions"]
 
     async def test_output_dimensions_omitted_when_unset(self, mock_litellm):
         """Test output dimensions are omitted when not configured."""
@@ -337,6 +401,7 @@ class TestLiteLLMSDKEmbeddings:
             init_call_args = mock_litellm.aembedding.call_args
             assert init_call_args.kwargs["api_base"] == "https://custom.api.com"
             assert init_call_args.kwargs["dimensions"] == 768
+            assert "allowed_openai_params" not in init_call_args.kwargs
 
             mock_litellm.embedding.return_value.data = [{"embedding": [0.1] * 768, "index": 0}]
             emb.encode(["test"])
@@ -344,6 +409,7 @@ class TestLiteLLMSDKEmbeddings:
             encode_call_args = mock_litellm.embedding.call_args
             assert encode_call_args.kwargs["api_base"] == "https://custom.api.com"
             assert encode_call_args.kwargs["dimensions"] == 768
+            assert "allowed_openai_params" not in encode_call_args.kwargs
 
     async def test_encoding_format_default_is_float(self, mock_litellm):
         """Test that encoding_format defaults to 'float' for backwards compatibility."""
@@ -396,7 +462,7 @@ class TestLiteLLMSDKEmbeddings:
         ):
             emb = LiteLLMSDKEmbeddings(
                 api_key="test_key",
-                model="gemini/gemini-embedding-2-preview",
+                model="gemini/gemini-embedding-2",
                 encoding_format="",
             )
             await emb.initialize()
@@ -449,17 +515,20 @@ class TestLiteLLMSDKEmbeddingsFactory:
             assert embeddings.api_key == "test_key"
             assert embeddings.model == "cohere/embed-english-v3.0"
 
-    def test_create_from_env_missing_api_key(self, monkeypatch):
-        """Test that missing API key raises error."""
-        # Mock get_config() with missing API key
+    def test_create_from_env_without_api_key(self, monkeypatch):
+        """Test that litellm-sdk works without an API key (e.g. AWS Bedrock with IAM)."""
         mock_config = MagicMock()
         mock_config.embeddings_provider = "litellm-sdk"
-        mock_config.embeddings_litellm_sdk_api_key = None  # Missing key
-        mock_config.embeddings_litellm_sdk_model = "cohere/embed-english-v3.0"
+        mock_config.embeddings_litellm_sdk_api_key = None
+        mock_config.embeddings_litellm_sdk_model = "bedrock/amazon.titan-embed-text-v2:0"
+        mock_config.embeddings_litellm_sdk_api_base = None
 
         with patch("hindsight_api.config.get_config", return_value=mock_config):
-            with pytest.raises(ValueError, match=ENV_EMBEDDINGS_LITELLM_SDK_API_KEY):
-                create_embeddings_from_env()
+            embeddings = create_embeddings_from_env()
+
+            assert isinstance(embeddings, LiteLLMSDKEmbeddings)
+            assert embeddings.api_key is None
+            assert embeddings.model == "bedrock/amazon.titan-embed-text-v2:0"
 
     def test_create_from_env_with_api_base(self, monkeypatch):
         """Test creating embeddings with custom API base."""
@@ -481,7 +550,7 @@ class TestLiteLLMSDKEmbeddingsFactory:
         mock_config = MagicMock()
         mock_config.embeddings_provider = "litellm-sdk"
         mock_config.embeddings_litellm_sdk_api_key = "test_key"
-        mock_config.embeddings_litellm_sdk_model = "gemini/gemini-embedding-2-preview"
+        mock_config.embeddings_litellm_sdk_model = "gemini/gemini-embedding-2"
         mock_config.embeddings_litellm_sdk_api_base = None
         mock_config.embeddings_litellm_sdk_output_dimensions = 768
 

@@ -542,6 +542,14 @@ article a:not(.button):not([class*="hash-link"]):hover {
   align-items: center !important;
 }
 
+/* Inline code inside admonition headings: don't inherit the transparent
+   text fill from the gradient title, or backticks render invisible. */
+[class*="admonitionHeading_"] code {
+  -webkit-text-fill-color: initial !important;
+  color: var(--ifm-color-content) !important;
+  background-image: none !important;
+}
+
 /* Admonition icon - gradient start color */
 [class*="admonitionIcon_"] svg,
 [class*="admonitionIcon_"] svg path {
@@ -1193,11 +1201,22 @@ html.docs-wrapper article blockquote p {
   line-height: 1.85;
 }
 
-/* Blog only: monospace body font — Supermemory-style */
+/* Blog only: sans-serif body font */
 html.blog-post-page article p,
 html.blog-post-page article li,
 html.blog-post-page article blockquote p {
-  font-family: 'JetBrains Mono', 'Fira Code', 'SF Mono', Monaco, Consolas, monospace;
+  font-family: 'Space Grotesk', 'Inter', sans-serif;
+  font-weight: 400;
+  letter-spacing: -0.01em;
+}
+
+/* Blog only: make bold text stand out more */
+html.blog-post-page article strong {
+  font-weight: 700;
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+  text-decoration-color: var(--ifm-color-primary);
 }
 
 /* Shared: bump heading sizes */

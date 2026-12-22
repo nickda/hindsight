@@ -11,6 +11,8 @@ Hindsight memory plugin for [OpenCode](https://opencode.ai) — give your AI cod
 
 ## Quick Start
 
+The plugin defaults to **Hindsight Cloud** (`https://api.hindsight.vectorize.io`). Just enable it and provide your API key.
+
 ### 1. Enable the plugin
 
 Add to your `opencode.json` (project) or `~/.config/opencode/opencode.json` (global):
@@ -24,23 +26,25 @@ Add to your `opencode.json` (project) or `~/.config/opencode/opencode.json` (glo
 
 OpenCode auto-installs plugins listed here on startup — no `npm install` required.
 
-### 2. Point to your Hindsight server
+### 2. Provide your Hindsight Cloud API key
+
+Get an API key at [ui.hindsight.vectorize.io/connect](https://ui.hindsight.vectorize.io/connect), then:
 
 ```bash
-# Self-hosted
-export HINDSIGHT_API_URL="http://localhost:8888"
+export HINDSIGHT_API_TOKEN="your-api-key"
 
-# Optional: override the memory bank ID
+# Optional: override the memory bank ID (defaults to "opencode")
 export HINDSIGHT_BANK_ID="my-project"
 ```
 
-### Using Hindsight Cloud
+That's it — the plugin now reads/writes against your Cloud bank.
 
-Get an API key at [ui.hindsight.vectorize.io/connect](https://ui.hindsight.vectorize.io/connect), then either export env vars:
+### Using a self-hosted Hindsight instance
+
+Point `HINDSIGHT_API_URL` at your server (the API key is then optional):
 
 ```bash
-export HINDSIGHT_API_URL="https://api.hindsight.vectorize.io"
-export HINDSIGHT_API_TOKEN="your-api-key"
+export HINDSIGHT_API_URL="http://localhost:8888"
 ```
 
 Or configure inline in `opencode.json`:
@@ -52,8 +56,7 @@ Or configure inline in `opencode.json`:
     [
       "@vectorize-io/opencode-hindsight",
       {
-        "hindsightApiUrl": "https://api.hindsight.vectorize.io",
-        "hindsightApiToken": "your-api-key"
+        "hindsightApiUrl": "http://localhost:8888"
       }
     ]
   ]
@@ -92,27 +95,37 @@ Create `~/.hindsight/opencode.json` for persistent configuration:
   "hindsightApiUrl": "http://localhost:8888",
   "hindsightApiToken": "your-api-key",
   "recallBudget": "mid",
-  "retainEveryNTurns": 10,
+  "retainEveryNTurns": 3,
   "debug": false
 }
 ```
 
 ### Environment Variables
 
-| Variable                      | Description                         | Default        |
-| ----------------------------- | ----------------------------------- | -------------- |
-| `HINDSIGHT_API_URL`           | Hindsight API base URL              | (required)     |
-| `HINDSIGHT_API_TOKEN`         | API key for authentication          | (none)         |
-| `HINDSIGHT_BANK_ID`           | Static memory bank ID               | `opencode`     |
-| `HINDSIGHT_AGENT_NAME`        | Agent name for dynamic bank IDs     | `opencode`     |
-| `HINDSIGHT_AUTO_RECALL`       | Auto-recall on session start        | `true`         |
-| `HINDSIGHT_AUTO_RETAIN`       | Auto-retain on session idle         | `true`         |
-| `HINDSIGHT_RETAIN_MODE`       | `full-session` or `last-turn`       | `full-session` |
-| `HINDSIGHT_RECALL_BUDGET`     | Recall budget: `low`, `mid`, `high` | `mid`          |
-| `HINDSIGHT_RECALL_MAX_TOKENS` | Max tokens for recall results       | `1024`         |
-| `HINDSIGHT_DYNAMIC_BANK_ID`   | Enable dynamic bank ID derivation   | `false`        |
-| `HINDSIGHT_BANK_MISSION`      | Bank mission/context                | (none)         |
-| `HINDSIGHT_DEBUG`             | Enable debug logging                | `false`        |
+| Variable                      | Description                                              | Default                               |
+| ----------------------------- | -------------------------------------------------------- | ------------------------------------- |
+| `HINDSIGHT_API_URL`           | Hindsight API base URL                                   | `https://api.hindsight.vectorize.io`  |
+| `HINDSIGHT_API_TOKEN`         | API key for authentication                               | (none — required for Hindsight Cloud) |
+| `HINDSIGHT_BANK_ID`           | Static memory bank ID                                    | `opencode`                            |
+| `HINDSIGHT_AGENT_NAME`        | Agent name for dynamic bank IDs                          | `opencode`                            |
+| `HINDSIGHT_AUTO_RECALL`       | Auto-recall on session start                             | `true`                                |
+| `HINDSIGHT_AUTO_RETAIN`       | Auto-retain on session idle                              | `true`                                |
+| `HINDSIGHT_RETAIN_MODE`       | `full-session` or `last-turn`                            | `full-session`                        |
+| `HINDSIGHT_RECALL_BUDGET`     | Recall budget: `low`, `mid`, `high`                      | `mid`                                 |
+| `HINDSIGHT_RECALL_MAX_TOKENS` | Max tokens for recall results                            | `1024`                                |
+| `HINDSIGHT_RECALL_TAGS`       | Comma-separated, filter recalls                          | (none)                                |
+| `HINDSIGHT_RECALL_TAGS_MATCH` | Tag match mode: `any`, `all`, `any_strict`, `all_strict` | `any`                                 |
+| `HINDSIGHT_RETAIN_TAGS`       | Comma-separated, added to every retain                   | (none)                                |
+| `HINDSIGHT_DYNAMIC_BANK_ID`   | Enable dynamic bank ID derivation                        | `false`                               |
+| `HINDSIGHT_BANK_MISSION`      | Bank mission/context                                     | (none)                                |
+
+> **Debug logging** is a config-only option (`"debug": true` in `opencode.json`
+> plugin options or `~/.hindsight/opencode.json`) — there is intentionally no
+> `HINDSIGHT_DEBUG` env var, because environment variables are unreliable to set
+> for OpenCode's plugin runtime (notably on Windows). Errors and the resolved
+> API URL/bank are logged regardless of this setting; `debug` only adds verbose
+> tracing. All plugin logs go to OpenCode's log stream (`service=hindsight`),
+> visible with `--print-logs` or in the OpenCode log files.
 
 ### Configuration Priority
 
@@ -145,7 +158,17 @@ For multi-project setups, enable dynamic bank ID derivation:
 export HINDSIGHT_DYNAMIC_BANK_ID=true
 ```
 
-The bank ID is composed from granularity fields (default: `agent::project`). Supported fields: `agent`, `project`, `channel`, `user`.
+The bank ID is composed from granularity fields (default: `agent::project`). Supported fields: `agent`, `project`, `gitProject`, `channel`, `user`.
+
+- `project` uses the working directory basename. With this field, separate git worktrees of the same repository end up with different bank IDs because their paths differ.
+- `gitProject` resolves to the main worktree's basename via `git rev-parse --git-common-dir`, so all linked worktrees of the same repository share a single bank. Falls back to the working directory basename when git is unavailable or the directory is not a repo. Use this in place of `project` if you want worktrees to share memory:
+
+```json
+{
+  "dynamicBankId": true,
+  "dynamicBankGranularity": ["agent", "gitProject"]
+}
+```
 
 **Note:** The bank ID is derived once when the plugin loads, from environment variables set before OpenCode starts. These dimensions are process-scoped — they don't change per session within a running OpenCode process. For per-user isolation, set the env vars before launching each user's OpenCode instance:
 

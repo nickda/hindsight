@@ -8,6 +8,7 @@ import hashlib
 import logging
 from dataclasses import dataclass
 
+from ...config import get_config
 from ..memory_engine import fq_table
 from .types import ChunkMetadata
 
@@ -69,7 +70,9 @@ async def delete_chunks_by_ids(conn, chunk_ids: list[str]) -> None:
     )
 
 
-async def store_chunks_batch(conn, bank_id: str, document_id: str, chunks: list[ChunkMetadata]) -> dict[int, str]:
+async def store_chunks_batch(
+    conn, bank_id: str, document_id: str, chunks: list[ChunkMetadata], ops=None
+) -> dict[int, str]:
     """
     Store document chunks in the database.
 
@@ -78,12 +81,18 @@ async def store_chunks_batch(conn, bank_id: str, document_id: str, chunks: list[
         bank_id: Bank identifier
         document_id: Document identifier
         chunks: List of ChunkMetadata objects
+        ops: DataAccessOps instance (from backend.ops)
 
     Returns:
         Dictionary mapping global chunk index to chunk_id
     """
     if not chunks:
         return {}
+
+    # When document text storage is disabled, persist empty chunk_text (the
+    # column is NOT NULL) while still computing content_hash from the real text
+    # so delta-retain dedup is unaffected.
+    store_text = get_config().store_document_text
 
     # Prepare chunk data for batch insert
     chunk_ids = []
@@ -95,26 +104,17 @@ async def store_chunks_batch(conn, bank_id: str, document_id: str, chunks: list[
     for chunk in chunks:
         chunk_id = f"{bank_id}_{document_id}_{chunk.chunk_index}"
         chunk_ids.append(chunk_id)
-        chunk_texts.append(chunk.chunk_text)
+        chunk_texts.append(chunk.chunk_text if store_text else "")
         chunk_indices.append(chunk.chunk_index)
         content_hashes.append(compute_chunk_hash(chunk.chunk_text))
         chunk_id_map[chunk.chunk_index] = chunk_id
 
     # Batch upsert all chunks. ON CONFLICT makes this idempotent: re-submitting
-    # a retain under the same document_id (the pattern in vectorize-io/hindsight#977)
-    # may produce chunk_ids that already exist when upstream cascade-delete or
-    # delta-retain paths don't run (or race with a concurrent task). Overwriting
-    # is the correct behavior per the document_id grouping semantics — the caller
-    # intends this chunk to hold the latest content at that (document_id, index).
-    await conn.execute(
-        f"""
-        INSERT INTO {fq_table("chunks")} (chunk_id, document_id, bank_id, chunk_text, chunk_index, content_hash)
-        SELECT * FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::integer[], $6::text[])
-        ON CONFLICT (chunk_id) DO UPDATE SET
-            chunk_text = EXCLUDED.chunk_text,
-            chunk_index = EXCLUDED.chunk_index,
-            content_hash = EXCLUDED.content_hash
-        """,
+    # a retain under the same document_id may produce chunk_ids that already exist.
+    # Overwriting is the correct behavior per document_id grouping semantics.
+    await ops.bulk_upsert_chunks(
+        conn,
+        fq_table("chunks"),
         chunk_ids,
         [document_id] * len(chunk_texts),
         [bank_id] * len(chunk_texts),

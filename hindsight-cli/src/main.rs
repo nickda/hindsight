@@ -287,7 +287,7 @@ enum BankCommands {
         /// Bank ID
         bank_id: String,
 
-        /// Filter by fact type (world, experience, opinion)
+        /// Filter by fact type (world, experience, observation)
         #[arg(short = 't', long)]
         fact_type: Option<String>,
 
@@ -368,6 +368,14 @@ enum BankCommands {
         /// Retain extraction mode (concise, verbose, custom)
         #[arg(long)]
         retain_extraction_mode: Option<String>,
+
+        /// Target maximum characters for each content chunk during retain
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        retain_chunk_size: Option<i64>,
+
+        /// Maximum characters for a JSONL line or conversation turn to keep whole during retain
+        #[arg(long, value_parser = clap::value_parser!(i64).range(1..))]
+        retain_structured_chunk_size: Option<i64>,
 
         /// Observations mission: what to synthesize into durable observations
         #[arg(long)]
@@ -455,7 +463,7 @@ enum MemoryCommands {
         /// Bank ID
         bank_id: String,
 
-        /// Filter by fact type (world, experience, opinion)
+        /// Filter by fact type (world, experience, observation)
         #[arg(short = 't', long)]
         fact_type: Option<String>,
 
@@ -489,8 +497,8 @@ enum MemoryCommands {
         /// Search query
         query: String,
 
-        /// Fact types to search (world, experience, opinion)
-        #[arg(short = 't', long, value_delimiter = ',', default_values = &["world", "experience", "opinion"])]
+        /// Fact types to search (world, experience, observation)
+        #[arg(short = 't', long, value_delimiter = ',', default_values = &["world", "experience", "observation"])]
         fact_type: Vec<String>,
 
         /// Thinking budget (low, mid, high)
@@ -524,6 +532,10 @@ enum MemoryCommands {
         /// Reference timestamp for recall (ISO 8601, e.g. 2023-05-30T23:40:00)
         #[arg(long)]
         query_timestamp: Option<String>,
+
+        /// Prefer observations: drop raw facts a returned observation was consolidated from (no effect unless observation + a raw type are both recalled)
+        #[arg(long)]
+        prefer_observations: bool,
     },
 
     /// Generate answers using bank identity (reflect/reasoning)
@@ -591,6 +603,12 @@ enum MemoryCommands {
         #[arg(short = 'c', long)]
         context: Option<String>,
 
+        /// When the content occurred (ISO 8601 datetime, e.g. 2024-01-15T10:30:00Z
+        /// or 2024-01-15). Pass "unset" to store without a timestamp.
+        /// Omit to default to now.
+        #[arg(short = 't', long)]
+        timestamp: Option<String>,
+
         /// Queue for background processing
         #[arg(long)]
         r#async: bool,
@@ -619,6 +637,10 @@ enum MemoryCommands {
         /// Queue for background processing
         #[arg(long)]
         r#async: bool,
+
+        /// Named retain strategy to use for these files (overrides the bank's default strategy)
+        #[arg(short = 's', long)]
+        strategy: Option<String>,
     },
 
     /// Delete a memory unit
@@ -635,8 +657,8 @@ enum MemoryCommands {
         /// Bank ID
         bank_id: String,
 
-        /// Fact type to clear (world, agent, opinion). If not specified, clears all types.
-        #[arg(short = 't', long, value_parser = ["world", "agent", "opinion"])]
+        /// Fact type to clear (world, experience, observation). If not specified, clears all types.
+        #[arg(short = 't', long, value_parser = ["world", "experience", "observation"])]
         fact_type: Option<String>,
 
         /// Skip confirmation prompt
@@ -1284,6 +1306,8 @@ fn run() -> Result<()> {
                 llm_base_url,
                 retain_mission,
                 retain_extraction_mode,
+                retain_chunk_size,
+                retain_structured_chunk_size,
                 observations_mission,
                 reflect_mission,
                 disposition_skepticism,
@@ -1298,6 +1322,8 @@ fn run() -> Result<()> {
                 llm_base_url,
                 retain_mission,
                 retain_extraction_mode,
+                retain_chunk_size,
+                retain_structured_chunk_size,
                 observations_mission,
                 reflect_mission,
                 disposition_skepticism,
@@ -1379,6 +1405,7 @@ fn run() -> Result<()> {
                 tags,
                 tags_match,
                 query_timestamp,
+                prefer_observations,
             } => commands::memory::recall(
                 &client,
                 &bank_id,
@@ -1392,6 +1419,7 @@ fn run() -> Result<()> {
                 tags,
                 tags_match,
                 query_timestamp,
+                prefer_observations,
                 verbose,
                 output_format,
             ),
@@ -1430,6 +1458,7 @@ fn run() -> Result<()> {
                 content,
                 doc_id,
                 context,
+                timestamp,
                 r#async,
                 document_tags,
             } => commands::memory::retain(
@@ -1438,6 +1467,7 @@ fn run() -> Result<()> {
                 content,
                 doc_id,
                 context,
+                timestamp,
                 r#async,
                 document_tags,
                 verbose,
@@ -1449,6 +1479,7 @@ fn run() -> Result<()> {
                 recursive,
                 context,
                 r#async,
+                strategy,
             } => commands::memory::retain_files(
                 &client,
                 &bank_id,
@@ -1456,6 +1487,7 @@ fn run() -> Result<()> {
                 recursive,
                 context,
                 r#async,
+                strategy,
                 verbose,
                 output_format,
             ),
@@ -2069,7 +2101,11 @@ fn handle_profile(cmd: ProfileCommands, output_format: OutputFormat) -> Result<(
             }
             let deleted = Config::delete_profile(&name)?;
             if output_format == OutputFormat::Pretty {
-                ui::print_success(&format!("Deleted profile '{}' ({})", name, deleted.display()));
+                ui::print_success(&format!(
+                    "Deleted profile '{}' ({})",
+                    name,
+                    deleted.display()
+                ));
             } else {
                 output::print_output(
                     &serde_json::json!({

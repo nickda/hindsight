@@ -111,7 +111,11 @@ def main():
 
     api_token = config.get("hindsightApiToken")
     try:
-        client = HindsightClient(api_url, api_token)
+        client = HindsightClient(
+            api_url,
+            api_token,
+            request_timeout_override=config.get("requestTimeoutSeconds"),
+        )
     except ValueError as e:
         print(f"[Hindsight] Invalid API URL: {e}", file=sys.stderr)
         return
@@ -177,6 +181,25 @@ def main():
             debug_log(config, f"Vault recall returned {len(vault_results)} results")
         except Exception as e:
             debug_log(config, f"Vault recall failed (non-fatal): {e}")
+
+    # Also recall from any additional banks (e.g. shared user profile bank)
+    additional_banks = config.get("recallAdditionalBanks", [])
+    for extra_bank_id in additional_banks:
+        try:
+            extra_response = client.recall(
+                bank_id=extra_bank_id,
+                query=query,
+                max_tokens=config.get("recallMaxTokens", 1024),
+                budget=config.get("recallBudget", "mid"),
+                types=config.get("recallTypes"),
+                timeout=10,
+            )
+            extra_results = extra_response.get("results", [])
+            if extra_results:
+                debug_log(config, f"Got {len(extra_results)} memories from additional bank '{extra_bank_id}'")
+                results = results + extra_results
+        except Exception as e:
+            debug_log(config, f"Recall from additional bank '{extra_bank_id}' failed: {e}")
 
     if not results and not vault_results:
         debug_log(config, "No memories or vault results found")

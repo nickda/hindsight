@@ -24,7 +24,9 @@ class RetainContentDict(TypedDict, total=False):
         tags: Visibility scope tags for this content item (optional)
         observation_scopes: How to scope observations for consolidation (optional).
             "per_tag" runs one pass per individual tag; "combined" (default) runs a
-            single pass with all tags; a list[list[str]] specifies exact passes.
+            single pass with all tags; "shared" runs a single pass over one global,
+            untagged scope so memories consolidate together regardless of tags;
+            a list[list[str]] specifies exact passes.
         update_mode: How to handle existing documents with the same document_id (optional).
             "replace" (default) deletes old data and reprocesses. "append" concatenates
             new content to the existing document and reprocesses.
@@ -38,7 +40,7 @@ class RetainContentDict(TypedDict, total=False):
     entities: list[dict[str, str]]  # [{"text": "...", "type": "..."}]
     tags: list[str]  # Visibility scope tags
     observation_scopes: (
-        Literal["per_tag", "combined", "all_combinations"] | list[list[str]]
+        Literal["per_tag", "combined", "all_combinations", "shared"] | list[list[str]]
     )  # Observation scopes for consolidation
     update_mode: Literal["replace", "append"]
 
@@ -57,7 +59,7 @@ class RetainContent:
     metadata: dict[str, str] = field(default_factory=dict)
     entities: list[dict[str, str]] = field(default_factory=list)  # User-provided entities
     tags: list[str] = field(default_factory=list)  # Visibility scope tags
-    observation_scopes: Literal["per_tag", "combined", "all_combinations"] | list[list[str]] | None = (
+    observation_scopes: Literal["per_tag", "combined", "all_combinations", "shared"] | list[list[str]] | None = (
         None  # Observation scopes
     )
 
@@ -99,7 +101,6 @@ class CausalRelation:
 
     relation_type: str  # "caused_by"
     target_fact_index: int  # Index of the target fact in the batch
-    strength: float = 1.0  # Strength of the causal relationship
 
 
 @dataclass
@@ -125,7 +126,7 @@ class ExtractedFact:
     mentioned_at: datetime | None = None
     metadata: dict[str, str] = field(default_factory=dict)
     tags: list[str] = field(default_factory=list)  # Visibility scope tags
-    observation_scopes: Literal["per_tag", "combined", "all_combinations"] | list[list[str]] | None = (
+    observation_scopes: Literal["per_tag", "combined", "all_combinations", "shared"] | list[list[str]] | None = (
         None  # Observation scopes
     )
 
@@ -177,7 +178,7 @@ class ProcessedFact:
     tags: list[str] = field(default_factory=list)
 
     # Observation scopes for consolidation
-    observation_scopes: Literal["per_tag", "combined", "all_combinations"] | list[list[str]] | None = None
+    observation_scopes: Literal["per_tag", "combined", "all_combinations", "shared"] | list[list[str]] | None = None
 
     @property
     def is_duplicate(self) -> bool:
@@ -226,21 +227,6 @@ class ProcessedFact:
 
 
 @dataclass
-class Phase3Context:
-    """
-    Data passed from Phase 2 to Phase 3 for entity link building.
-
-    Contains the unit IDs and entity resolution data needed to build
-    entity links for UI graph visualization after the write transaction commits.
-    """
-
-    unit_ids: list[str] = field(default_factory=list)
-    resolved_entity_ids: list[str] = field(default_factory=list)
-    entity_to_unit: list[tuple] = field(default_factory=list)
-    unit_to_entity_ids: dict[str, list[str]] = field(default_factory=dict)
-
-
-@dataclass
 class EntityResolutionResult:
     """
     Result of Phase 1 entity resolution.
@@ -262,21 +248,6 @@ class Phase1Result:
 
     entities: EntityResolutionResult
     semantic_ann_links: list[tuple]
-
-
-@dataclass
-class EntityLink:
-    """
-    Link between two memory units through a shared entity.
-
-    Used for entity-based graph connections in the memory graph.
-    """
-
-    from_unit_id: UUID
-    to_unit_id: UUID
-    entity_id: UUID
-    link_type: str = "entity"
-    weight: float = 1.0
 
 
 @dataclass

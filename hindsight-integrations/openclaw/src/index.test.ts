@@ -1,7 +1,9 @@
 import { describe, it, expect } from "vitest";
+import { createRequire } from "module";
 import {
   stripMemoryTags,
   extractRecallQuery,
+  formatCurrentTimeForRecall,
   formatMemories,
   prepareRetentionTranscript,
   countUserTurns,
@@ -14,6 +16,7 @@ import {
   parseSessionKey,
   extractTelegramDirectSenderId,
   resolveSessionIdentity,
+  resolveAndCacheIdentity,
   getIdentitySkipReason,
   isEphemeralOperationalText,
   deriveBankId,
@@ -21,8 +24,23 @@ import {
   extractInlineRetainTags,
   stripInlineRetainTags,
   stripInlineTimestampPrefix,
+  stripRuntimeEnvelope,
+  getPluginConfig,
+  formatHookPerf,
+  DEFAULT_RETAIN_CONTEXT,
 } from "./index.js";
-import type { PluginConfig, MemoryResult } from "./types.js";
+import type { PluginConfig, MemoryResult, MoltbotPluginAPI } from "./types.js";
+
+const require = createRequire(import.meta.url);
+const openclawManifest = require("../openclaw.plugin.json") as {
+  configSchema?: {
+    properties?: {
+      retainContext?: {
+        default?: string;
+      };
+    };
+  };
+};
 
 // ---------------------------------------------------------------------------
 // stripMemoryTags
@@ -76,6 +94,32 @@ describe("stripMemoryTags", () => {
     expect(result).toContain("[role: user]");
     expect(result).toContain("How do I enable dark mode?");
     expect(result).toContain("[role: assistant]");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// stripRuntimeEnvelope
+// ---------------------------------------------------------------------------
+
+describe("stripRuntimeEnvelope", () => {
+  it("strips leading message id and opaque sender prefix while preserving text", () => {
+    const input =
+      "[message_id: om_x100b6d3512c5ccb0c084ad240a38842]\n" +
+      "ou_cb923a19782fe748cd9fff99454eee31: 我是只retain context的那次改动";
+
+    expect(stripRuntimeEnvelope(input)).toBe("我是只retain context的那次改动");
+  });
+
+  it("removes standalone opaque runtime ids", () => {
+    const input = "om_x100b6d3512c5ccb0c084ad240a38842\n真实内容\noc_abcdef123456";
+
+    expect(stripRuntimeEnvelope(input)).toBe("真实内容");
+  });
+
+  it("does not strip ordinary user text with a colon", () => {
+    const input = "计划: 今天修 retain 污染";
+
+    expect(stripRuntimeEnvelope(input)).toBe(input);
   });
 });
 
@@ -137,6 +181,16 @@ describe("extractRecallQuery", () => {
     const result = extractRecallQuery(undefined, prompt);
     expect(result).not.toContain("[from: Alice]");
     expect(result).toContain("What should I eat for lunch?");
+  });
+
+  it("strips Feishu runtime ids from recall query text", () => {
+    const rawMessage =
+      "[message_id: om_x100b6d3512c5ccb0c084ad240a38842]\n" +
+      "ou_cb923a19782fe748cd9fff99454eee31: 这个修复是否进入生产？";
+
+    const result = extractRecallQuery(rawMessage, undefined);
+
+    expect(result).toBe("这个修复是否进入生产？");
   });
 
   it("handles full envelope with System lines, channel header, and from footer", () => {
@@ -248,6 +302,22 @@ describe("formatMemories", () => {
 });
 
 // ---------------------------------------------------------------------------
+// formatCurrentTimeForRecall — UTC label (#1789, mirrors #1568)
+// ---------------------------------------------------------------------------
+
+describe("formatCurrentTimeForRecall", () => {
+  it("renders the UTC suffix so the LLM doesn't misread it as local time", () => {
+    const fixed = new Date(Date.UTC(2026, 4, 27, 16, 25, 0)); // 2026-05-27 16:25 UTC
+    expect(formatCurrentTimeForRecall(fixed)).toBe("2026-05-27 16:25 UTC");
+  });
+
+  it("zero-pads month / day / hours / minutes", () => {
+    const fixed = new Date(Date.UTC(2026, 0, 3, 4, 5, 0));
+    expect(formatCurrentTimeForRecall(fixed)).toBe("2026-01-03 04:05 UTC");
+  });
+});
+
+// ---------------------------------------------------------------------------
 // retention helpers
 // ---------------------------------------------------------------------------
 
@@ -346,6 +416,7 @@ describe("buildRetainRequest", () => {
     expect(request).toEqual({
       content: "hello world",
       documentId: "openclaw:agent:main:main",
+      context: DEFAULT_RETAIN_CONTEXT,
       metadata: {
         retained_at: expect.any(String),
         message_count: "2",
@@ -363,6 +434,66 @@ describe("buildRetainRequest", () => {
       tags: ["source_system:openclaw", "agent:agentname"],
       updateMode: "append",
     });
+  });
+
+  it("includes the default retain context guidance", () => {
+    const request = buildRetainRequest("hello world", 1, {}, {}, 1700000000000, { turnIndex: 1 });
+
+    expect(request.context).toBe(DEFAULT_RETAIN_CONTEXT);
+  });
+
+  it("keeps sender/channel/provider in retain metadata", () => {
+    const request = buildRetainRequest(
+      "hello world",
+      1,
+      {
+        sessionKey: "agent:main:feishu:oc_abcdef123456",
+        messageProvider: "feishu",
+        channelId: "oc_abcdef123456",
+        senderId: "ou_cb923a19782fe748cd9fff99454eee31",
+      },
+      {},
+      1700000000000,
+      { turnIndex: 1 }
+    );
+
+    expect(request.metadata).toMatchObject({
+      provider: "feishu",
+      channel_id: "oc_abcdef123456",
+      sender_id: "ou_cb923a19782fe748cd9fff99454eee31",
+    });
+  });
+
+  it("describes routing metadata and assistant/user roles in the default retain context", () => {
+    expect(DEFAULT_RETAIN_CONTEXT).toContain("routing identifiers");
+    expect(DEFAULT_RETAIN_CONTEXT).toContain("operational routing identifiers");
+    expect(DEFAULT_RETAIN_CONTEXT).toContain("AI assistant");
+  });
+
+  it("uses a configured retain context when provided", () => {
+    const request = buildRetainRequest(
+      "hello world",
+      1,
+      {},
+      { retainContext: "Custom extraction guidance." },
+      1700000000000,
+      { turnIndex: 1 }
+    );
+
+    expect(request.context).toBe("Custom extraction guidance.");
+  });
+
+  it("trims configured retain context before sending it", () => {
+    const request = buildRetainRequest(
+      "hello world",
+      1,
+      {},
+      { retainContext: "  Custom extraction guidance. \n" },
+      1700000000000,
+      { turnIndex: 1 }
+    );
+
+    expect(request.context).toBe("Custom extraction guidance.");
   });
 
   it("falls back to per-turn doc id when appendSupported is false (older API)", () => {
@@ -399,28 +530,6 @@ describe("buildRetainRequest", () => {
     expect(request.updateMode).toBeUndefined();
   });
 
-  it("uses per-turn document ids when retainDocumentScope is 'turn'", () => {
-    const request = buildRetainRequest(
-      "hello world",
-      2,
-      {
-        agentId: "main",
-        sessionKey: "agent:main:main",
-        messageProvider: "discord",
-        channelId: "channel:123",
-        senderId: "user:456",
-      },
-      {
-        retainSource: "openclaw",
-        retainDocumentScope: "turn",
-      },
-      1700000000000,
-      { turnIndex: 7 }
-    );
-
-    expect(request.documentId).toBe("openclaw:agent:main:main:turn:000007");
-  });
-
   it("uses window ids and metadata for chunked retention", () => {
     const request = buildRetainRequest(
       "hello world",
@@ -433,7 +542,6 @@ describe("buildRetainRequest", () => {
       },
       {
         retainSource: "openclaw",
-        retainDocumentScope: "turn",
       },
       1700000000000,
       {
@@ -649,6 +757,73 @@ describe("prepareRetentionTranscript", () => {
     expect(result?.transcript).not.toContain("client:acme");
   });
 
+  it("strips OpenClaw metadata and Feishu runtime headers from retained structured content", () => {
+    const messages = [
+      {
+        role: "user",
+        content:
+          'Conversation info (untrusted metadata):\n```json\n{"message_id":"om_x100b6d3512c5ccb0c084ad240a38842","sender_id":"ou_cb923a19782fe748cd9fff99454eee31"}\n```\n' +
+          "[message_id: om_x100b6d3512c5ccb0c084ad240a38842]\n" +
+          "ou_cb923a19782fe748cd9fff99454eee31: 我是只retain context的那次改动",
+      },
+    ];
+
+    const result = prepareRetentionTranscript(messages, baseConfig);
+
+    expect(result).not.toBeNull();
+    expect(JSON.parse(result!.transcript)).toEqual([
+      {
+        role: "user",
+        content: [{ type: "text", text: "我是只retain context的那次改动" }],
+      },
+    ]);
+    expect(result!.transcript).not.toContain("Conversation info");
+    expect(result!.transcript).not.toContain("message_id");
+    expect(result!.transcript).not.toContain("om_x100b6d3512c5ccb0c084ad240a38842");
+    expect(result!.transcript).not.toContain("ou_cb923a19782fe748cd9fff99454eee31");
+  });
+
+  it("strips Feishu runtime headers from retained text-only content", () => {
+    const config: PluginConfig = { ...baseConfig, retainToolCalls: false };
+    const messages = [
+      {
+        role: "user",
+        content:
+          "[message_id: om_x100b6d3512c5ccb0c084ad240a38842]\n" +
+          "ou_cb923a19782fe748cd9fff99454eee31: 我是只retain context的那次改动",
+      },
+    ];
+
+    const result = prepareRetentionTranscript(messages, config);
+
+    expect(result).not.toBeNull();
+    expect(JSON.parse(result!.transcript)).toEqual([
+      { role: "user", content: "我是只retain context的那次改动" },
+    ]);
+  });
+
+  it("strips runtime headers that appear after an inline timestamp", () => {
+    const messages = [
+      {
+        role: "user",
+        content:
+          "[Wed 2026-06-03 19:54 GMT+8]\n" +
+          "[message_id: om_x100b6d3512c5ccb0c084ad240a38842]\n" +
+          "ou_cb923a19782fe748cd9fff99454eee31: 我是只retain context的那次改动",
+      },
+    ];
+
+    const result = prepareRetentionTranscript(messages, baseConfig);
+
+    expect(result).not.toBeNull();
+    expect(JSON.parse(result!.transcript)).toEqual([
+      {
+        role: "user",
+        content: [{ type: "text", text: "我是只retain context的那次改动" }],
+      },
+    ]);
+  });
+
   it("strips memory tags from user message when prependContext is prepended to it", () => {
     // Simulates the host prepending prependContext to the user message content
     const userContent = `<hindsight_memories>\nRelevant memories:\n- User prefers dark mode [world]\n\nUser message: What is dark mode?\n</hindsight_memories>\nWhat is dark mode?`;
@@ -799,6 +974,32 @@ describe("prepareRetentionTranscript", () => {
     // The middle message becomes empty after tag stripping, so messageCount should be 2
     expect(result?.messageCount).toBe(2);
   });
+
+  it("does not wrap retained JSON content in a context header", () => {
+    const config: PluginConfig = { ...baseConfig, retainToolCalls: false };
+    const messages = [{ role: "user", content: "What's MIN-123 status?" }];
+    const result = prepareRetentionTranscript(messages, config);
+    expect(result).not.toBeNull();
+    const parsed = JSON.parse(result!.transcript);
+    expect(parsed).toEqual([{ role: "user", content: "What's MIN-123 status?" }]);
+    expect(result!.transcript).not.toContain("[context]");
+    expect(result!.transcript).not.toContain("sender:");
+    expect(result!.transcript).not.toContain("channel:");
+    expect(result!.transcript).not.toContain("provider:");
+    expect(result?.messageCount).toBe(1);
+  });
+
+  it("does not wrap retained text content in a context header", () => {
+    const config: PluginConfig = { ...baseConfig, retainFormat: "text" };
+    const messages = [{ role: "user", content: "ping" }];
+    const result = prepareRetentionTranscript(messages, config);
+    expect(result).not.toBeNull();
+    expect(result!.transcript).not.toContain("[context]");
+    expect(result!.transcript).not.toContain("sender:");
+    expect(result!.transcript).not.toContain("channel:");
+    expect(result!.transcript).not.toContain("provider:");
+    expect(result!.transcript).toContain("[role: user]\nping\n[user:end]");
+  });
 });
 
 // ---------------------------------------------------------------------------
@@ -869,6 +1070,26 @@ describe("composeRecallQuery", () => {
     expect(query).toContain("assistant: Got it, dark mode noted.");
     // latest message should appear after prior context
     expect(query.indexOf("Prior context:")).toBeLessThan(query.indexOf("What theme do I prefer?"));
+  });
+
+  it("strips Feishu runtime ids from prior recall context", () => {
+    const messages = [
+      {
+        role: "user",
+        content:
+          "[message_id: om_x100b6d3512c5ccb0c084ad240a38842]\n" +
+          "ou_cb923a19782fe748cd9fff99454eee31: 我在修 retain 污染",
+      },
+      { role: "assistant", content: "收到。" },
+      { role: "user", content: "现在状态呢？" },
+    ];
+
+    const query = composeRecallQuery("现在状态呢？", messages, 2);
+
+    expect(query).toContain("user: 我在修 retain 污染");
+    expect(query).not.toContain("message_id");
+    expect(query).not.toContain("om_x100b6d3512c5ccb0c084ad240a38842");
+    expect(query).not.toContain("ou_cb923a19782fe748cd9fff99454eee31");
   });
 
   it("respects recallRoles when building prior context", () => {
@@ -974,12 +1195,10 @@ describe("session identity helpers", () => {
     expect(bankId).toBe("main::direct%3A12345::12345");
   });
 
-  it("marks operational main sessions as skippable", () => {
+  it("allows agent:*:main sessions by default (default granularity includes 'agent')", () => {
     const result = getIdentitySkipReason({ sessionKey: "agent:main:main" });
-    expect(result.reason).toEqual({
-      kind: "final",
-      detail: "internal main session agent:main:main",
-    });
+    expect(result.reason).toBeUndefined();
+    expect(result.resolvedCtx?.senderId).toBe("agent-user:main");
   });
 
   it.each([
@@ -1079,10 +1298,20 @@ describe("session identity helpers", () => {
     expect(result.resolvedCtx?.senderId).toBe("agent-user:main");
   });
 
-  it("does not broaden the carve-out when dynamicBankId is false but bankId is missing", () => {
+  it("allows agent:*:main when dynamicBankId is false but bankId is missing (default granularity includes 'agent')", () => {
     const result = getIdentitySkipReason(
       { sessionKey: "agent:main:main" },
       { dynamicBankId: false }
+    );
+    // Default agentBanking is true (default granularity includes 'agent'),
+    // so the session is allowed even without an explicit bankId.
+    expect(result.reason).toBeUndefined();
+  });
+
+  it("does not broaden the carve-out when granularity excludes 'agent' and bankId is missing", () => {
+    const result = getIdentitySkipReason(
+      { sessionKey: "agent:main:main" },
+      { dynamicBankId: false, dynamicBankGranularity: ["channel", "user"] }
     );
     expect(result.reason).toEqual({
       kind: "final",
@@ -1090,8 +1319,17 @@ describe("session identity helpers", () => {
     });
   });
 
-  it("preserves default skip behavior when agent banking is not enabled", () => {
+  it("allows agent:*:main sessions with empty config (default granularity includes 'agent')", () => {
     const result = getIdentitySkipReason({ sessionKey: "agent:main:main" }, {});
+    expect(result.reason).toBeUndefined();
+    expect(result.resolvedCtx?.senderId).toBe("agent-user:main");
+  });
+
+  it("skips agent:*:main sessions when granularity explicitly excludes 'agent'", () => {
+    const result = getIdentitySkipReason(
+      { sessionKey: "agent:main:main" },
+      { dynamicBankGranularity: ["channel", "user"] }
+    );
     expect(result.reason).toEqual({
       kind: "final",
       detail: "internal main session agent:main:main",
@@ -1104,6 +1342,90 @@ describe("session identity helpers", () => {
       isEphemeralOperationalText("[role: user]\nA new session was started via /new.\n[user:end]")
     ).toBe(true);
     expect(isEphemeralOperationalText("Tell me what I said about dark mode.")).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// resolveAndCacheIdentity — dispatch-surface gate (#1541)
+// ---------------------------------------------------------------------------
+
+describe("resolveAndCacheIdentity dispatch-surface gate (#1541)", () => {
+  it("does not skip when session provider is synthetic 'main' (telegram dispatch)", () => {
+    const { resolvedCtx, skipReason } = resolveAndCacheIdentity({
+      sessionKey: "agent:bug1541-tg:main",
+      ctx: { sessionKey: "agent:bug1541-tg:main" },
+      dispatchChannel: "telegram",
+    });
+
+    expect(skipReason).toBeUndefined();
+    expect(resolvedCtx?.messageProvider).toBe("telegram");
+  });
+
+  it("does not skip when session provider is synthetic 'main' (webchat dispatch)", () => {
+    const { skipReason } = resolveAndCacheIdentity({
+      sessionKey: "agent:bug1541-wc:main",
+      ctx: { sessionKey: "agent:bug1541-wc:main" },
+      dispatchChannel: "webchat",
+    });
+
+    expect(skipReason).toBeUndefined();
+  });
+
+  it("does not skip when a static bankId is configured (feishu session via webchat)", () => {
+    const { skipReason } = resolveAndCacheIdentity({
+      sessionKey: "agent:main:feishu:direct:user-1541-static",
+      ctx: {
+        sessionKey: "agent:main:feishu:direct:user-1541-static",
+        senderId: "user-1541-static",
+      },
+      dispatchChannel: "webchat",
+      pluginConfig: { dynamicBankId: false, bankId: "shared-bank" },
+    });
+
+    expect(skipReason).toBeUndefined();
+  });
+
+  it("does not skip when granularity excludes channel and provider (qqbot via webchat)", () => {
+    const { skipReason } = resolveAndCacheIdentity({
+      sessionKey: "agent:main:qqbot:direct:user-1541-agentonly",
+      ctx: {
+        sessionKey: "agent:main:qqbot:direct:user-1541-agentonly",
+        senderId: "user-1541-agentonly",
+      },
+      dispatchChannel: "webchat",
+      pluginConfig: { dynamicBankGranularity: ["agent", "user"] },
+    });
+
+    expect(skipReason).toBeUndefined();
+  });
+
+  it("still skips real-provider mismatch with default granularity (qqbot via webchat)", () => {
+    const { skipReason } = resolveAndCacheIdentity({
+      sessionKey: "agent:main:qqbot:direct:user-1541-default",
+      ctx: {
+        sessionKey: "agent:main:qqbot:direct:user-1541-default",
+        senderId: "user-1541-default",
+      },
+      dispatchChannel: "webchat",
+    });
+
+    expect(skipReason).toEqual({
+      kind: "final",
+      detail: "dispatch surface webchat does not match session provider qqbot",
+    });
+  });
+
+  it("does not skip when dispatch surface matches session provider (qqbot via qqbot)", () => {
+    const { skipReason } = resolveAndCacheIdentity({
+      sessionKey: "agent:main:qqbot:direct:user-1541-match",
+      ctx: {
+        sessionKey: "agent:main:qqbot:direct:user-1541-match",
+        senderId: "user-1541-match",
+      },
+      dispatchChannel: "qqbot",
+    });
+
+    expect(skipReason).toBeUndefined();
   });
 });
 
@@ -1158,5 +1480,194 @@ describe("meetsMinimumVersion", () => {
   it("returns false for malformed versions instead of throwing", () => {
     expect(meetsMinimumVersion("garbage", "0.5.0")).toBe(false);
     expect(meetsMinimumVersion("", "0.5.0")).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// getPluginConfig — whitelist normalisation
+// ---------------------------------------------------------------------------
+
+function makeApi(rawConfig: Record<string, unknown>): MoltbotPluginAPI {
+  return {
+    config: { plugins: { entries: { "hindsight-openclaw": { config: rawConfig } } } },
+    registerService: () => undefined,
+    on: () => undefined,
+    logger: { info: () => undefined, warn: () => undefined, error: () => undefined },
+  } as unknown as MoltbotPluginAPI;
+}
+
+describe("getPluginConfig — retainQueue whitelist (#1443)", () => {
+  it("passes retainQueuePath through when set to a non-empty string", () => {
+    const cfg = getPluginConfig(makeApi({ retainQueuePath: "/custom/path/retain.jsonl" }));
+    expect(cfg.retainQueuePath).toBe("/custom/path/retain.jsonl");
+  });
+
+  it("drops retainQueuePath when blank or non-string", () => {
+    expect(getPluginConfig(makeApi({ retainQueuePath: "   " })).retainQueuePath).toBeUndefined();
+    expect(getPluginConfig(makeApi({ retainQueuePath: 42 })).retainQueuePath).toBeUndefined();
+    expect(getPluginConfig(makeApi({})).retainQueuePath).toBeUndefined();
+  });
+
+  it("passes retainQueueMaxAgeMs through (including the sentinel -1)", () => {
+    expect(getPluginConfig(makeApi({ retainQueueMaxAgeMs: 86_400_000 })).retainQueueMaxAgeMs).toBe(
+      86_400_000
+    );
+    expect(getPluginConfig(makeApi({ retainQueueMaxAgeMs: -1 })).retainQueueMaxAgeMs).toBe(-1);
+  });
+
+  it("drops retainQueueMaxAgeMs when not a number", () => {
+    expect(
+      getPluginConfig(makeApi({ retainQueueMaxAgeMs: "86400000" })).retainQueueMaxAgeMs
+    ).toBeUndefined();
+  });
+
+  it("passes retainQueueFlushIntervalMs through when positive", () => {
+    expect(
+      getPluginConfig(makeApi({ retainQueueFlushIntervalMs: 30_000 })).retainQueueFlushIntervalMs
+    ).toBe(30_000);
+  });
+
+  it("drops retainQueueFlushIntervalMs when zero, negative, or non-number", () => {
+    expect(
+      getPluginConfig(makeApi({ retainQueueFlushIntervalMs: 0 })).retainQueueFlushIntervalMs
+    ).toBeUndefined();
+    expect(
+      getPluginConfig(makeApi({ retainQueueFlushIntervalMs: -5 })).retainQueueFlushIntervalMs
+    ).toBeUndefined();
+  });
+});
+
+describe("getPluginConfig — enableKnowledgeTools whitelist", () => {
+  // Regression: the field was declared on PluginConfig and read at the
+  // tool-registration site, but never copied through getPluginConfig, so the
+  // runtime value was always undefined and the agent_knowledge_* tools never
+  // registered (live since the feature was first added on Apr 29 2026).
+  it("passes enableKnowledgeTools=true through when set", () => {
+    const cfg = getPluginConfig(makeApi({ enableKnowledgeTools: true }));
+    expect(cfg.enableKnowledgeTools).toBe(true);
+  });
+
+  it("defaults to false when not set or set to a non-boolean truthy value", () => {
+    expect(getPluginConfig(makeApi({})).enableKnowledgeTools).toBe(false);
+    expect(getPluginConfig(makeApi({ enableKnowledgeTools: false })).enableKnowledgeTools).toBe(
+      false
+    );
+    expect(getPluginConfig(makeApi({ enableKnowledgeTools: "true" })).enableKnowledgeTools).toBe(
+      false
+    );
+    expect(getPluginConfig(makeApi({ enableKnowledgeTools: 1 })).enableKnowledgeTools).toBe(false);
+  });
+});
+
+describe("formatHookPerf (#1406)", () => {
+  it("emits the hook name, total ms, and field key=value pairs", () => {
+    const line = formatHookPerf("before_prompt_build", 4200, {
+      recall_main: "3800ms",
+      source: "fresh",
+      results: 3,
+    });
+    expect(line).toBe(
+      "perf: before_prompt_build hook_total=4200ms recall_main=3800ms source=fresh results=3"
+    );
+  });
+
+  it("renders agent_end fields including string outcome and numeric counts", () => {
+    const line = formatHookPerf("agent_end", 1200, {
+      retain: "1100ms",
+      outcome: "ok",
+      bank: "main",
+      messages: 4,
+    });
+    expect(line).toBe(
+      "perf: agent_end hook_total=1200ms retain=1100ms outcome=ok bank=main messages=4"
+    );
+  });
+
+  it("skips fields whose value is undefined", () => {
+    const line = formatHookPerf("before_prompt_build", 50, {
+      recall_main: undefined,
+      source: "skipped",
+      results: 0,
+    });
+    expect(line).toBe("perf: before_prompt_build hook_total=50ms source=skipped results=0");
+  });
+});
+
+describe("getPluginConfig — debugPerfTiming flag (#1406)", () => {
+  it("defaults to false when unset", () => {
+    expect(getPluginConfig(makeApi({})).debugPerfTiming).toBe(false);
+  });
+
+  it("only accepts strict true (not truthy)", () => {
+    expect(getPluginConfig(makeApi({ debugPerfTiming: true })).debugPerfTiming).toBe(true);
+    expect(getPluginConfig(makeApi({ debugPerfTiming: false })).debugPerfTiming).toBe(false);
+    expect(getPluginConfig(makeApi({ debugPerfTiming: "yes" })).debugPerfTiming).toBe(false);
+    expect(getPluginConfig(makeApi({ debugPerfTiming: 1 })).debugPerfTiming).toBe(false);
+  });
+});
+
+describe("getPluginConfig — mission semantics (#1270, #1353)", () => {
+  it("does not substitute a default mission when bankMission is unset", () => {
+    const cfg = getPluginConfig(makeApi({}));
+    expect(cfg.bankMission).toBeUndefined();
+  });
+
+  it("treats empty-string bankMission as opt-out (no default fallback)", () => {
+    const cfg = getPluginConfig(makeApi({ bankMission: "" }));
+    expect(cfg.bankMission).toBeUndefined();
+  });
+
+  it("passes through an explicit bankMission verbatim", () => {
+    const cfg = getPluginConfig(makeApi({ bankMission: "You are Cooper, the orchestrator." }));
+    expect(cfg.bankMission).toBe("You are Cooper, the orchestrator.");
+  });
+
+  it("exposes retainMission and observationsMission when set", () => {
+    const cfg = getPluginConfig(
+      makeApi({
+        retainMission: "Extract architectural decisions only.",
+        observationsMission: "Synthesise stable preferences.",
+      })
+    );
+    expect(cfg.retainMission).toBe("Extract architectural decisions only.");
+    expect(cfg.observationsMission).toBe("Synthesise stable preferences.");
+  });
+
+  it("treats empty-string retainMission and observationsMission as unset", () => {
+    const cfg = getPluginConfig(makeApi({ retainMission: "", observationsMission: "" }));
+    expect(cfg.retainMission).toBeUndefined();
+    expect(cfg.observationsMission).toBeUndefined();
+  });
+});
+
+describe("getPluginConfig — retainContext", () => {
+  it("defaults retainContext to the built-in OpenClaw transcript guidance", () => {
+    const cfg = getPluginConfig(makeApi({}));
+    expect(cfg.retainContext).toBe(DEFAULT_RETAIN_CONTEXT);
+  });
+
+  it("passes through an explicit non-empty retainContext", () => {
+    const cfg = getPluginConfig(makeApi({ retainContext: "Treat IDs as routing metadata." }));
+    expect(cfg.retainContext).toBe("Treat IDs as routing metadata.");
+  });
+
+  it("trims an explicit retainContext", () => {
+    const cfg = getPluginConfig(makeApi({ retainContext: " Treat IDs as routing metadata. \n" }));
+    expect(cfg.retainContext).toBe("Treat IDs as routing metadata.");
+  });
+
+  it("falls back to the default when retainContext is blank or non-string", () => {
+    expect(getPluginConfig(makeApi({ retainContext: "" })).retainContext).toBe(
+      DEFAULT_RETAIN_CONTEXT
+    );
+    expect(getPluginConfig(makeApi({ retainContext: 42 })).retainContext).toBe(
+      DEFAULT_RETAIN_CONTEXT
+    );
+  });
+
+  it("keeps the plugin manifest default in sync with the code default", () => {
+    expect(openclawManifest.configSchema?.properties?.retainContext?.default).toBe(
+      DEFAULT_RETAIN_CONTEXT
+    );
   });
 });

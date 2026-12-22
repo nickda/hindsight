@@ -106,8 +106,6 @@ def test_gemini_llm_no_safety_settings_is_none():
 @pytest.mark.asyncio
 async def test_call_applies_safety_settings():
     """call() includes safety_settings in GenerateContentConfig when configured."""
-    from google.genai import types as genai_types
-
     provider = _make_gemini_provider(safety_settings=SAMPLE_SAFETY_SETTINGS)
 
     # Build a fake successful response
@@ -133,13 +131,17 @@ async def test_call_applies_safety_settings():
     assert hasattr(config_arg, "safety_settings"), "Config should have safety_settings"
     assert config_arg.safety_settings is not None
 
-    categories = [s.category.value if hasattr(s.category, "value") else str(s.category) for s in config_arg.safety_settings]
+    categories = [
+        s.category.value if hasattr(s.category, "value") else str(s.category) for s in config_arg.safety_settings
+    ]
     assert "HARM_CATEGORY_HARASSMENT" in categories
     assert "HARM_CATEGORY_HATE_SPEECH" in categories
     assert "HARM_CATEGORY_SEXUALLY_EXPLICIT" in categories
     assert "HARM_CATEGORY_DANGEROUS_CONTENT" in categories
 
-    thresholds = [s.threshold.value if hasattr(s.threshold, "value") else str(s.threshold) for s in config_arg.safety_settings]
+    thresholds = [
+        s.threshold.value if hasattr(s.threshold, "value") else str(s.threshold) for s in config_arg.safety_settings
+    ]
     assert all(t == "BLOCK_NONE" for t in thresholds)
 
 
@@ -212,7 +214,9 @@ async def test_call_with_tools_applies_safety_settings():
 
     assert config_arg is not None
     assert config_arg.safety_settings is not None
-    categories = [s.category.value if hasattr(s.category, "value") else str(s.category) for s in config_arg.safety_settings]
+    categories = [
+        s.category.value if hasattr(s.category, "value") else str(s.category) for s in config_arg.safety_settings
+    ]
     assert "HARM_CATEGORY_HARASSMENT" in categories
 
 
@@ -266,7 +270,9 @@ async def test_with_config_overrides_instance_settings():
 
     config_arg = provider._provider_impl._client.aio.models.generate_content.call_args.kwargs.get("config")
     assert config_arg is not None
-    categories = [s.category.value if hasattr(s.category, "value") else str(s.category) for s in config_arg.safety_settings]
+    categories = [
+        s.category.value if hasattr(s.category, "value") else str(s.category) for s in config_arg.safety_settings
+    ]
     # Should use override_settings (HATE_SPEECH), not instance_settings (HARASSMENT)
     assert "HARM_CATEGORY_HATE_SPEECH" in categories
     assert "HARM_CATEGORY_HARASSMENT" not in categories
@@ -285,7 +291,9 @@ async def test_with_config_none_falls_back_to_instance():
 
     config_arg = provider._provider_impl._client.aio.models.generate_content.call_args.kwargs.get("config")
     assert config_arg is not None
-    categories = [s.category.value if hasattr(s.category, "value") else str(s.category) for s in config_arg.safety_settings]
+    categories = [
+        s.category.value if hasattr(s.category, "value") else str(s.category) for s in config_arg.safety_settings
+    ]
     assert "HARM_CATEGORY_HARASSMENT" in categories
 
 
@@ -309,8 +317,12 @@ async def test_with_config_resets_after_call():
 # ─── LLMProvider reads safety settings from config ────────────────────────────
 
 
-def test_llm_provider_reads_safety_settings_from_config():
-    """LLMProvider reads llm_gemini_safety_settings from global config for Gemini provider."""
+def test_llm_provider_from_env_reads_safety_settings():
+    """from_env() resolves llm_gemini_safety_settings from the environment.
+
+    The constructor itself is config-free; the env-reading factory supplies the
+    server default (the engine builds do the same from config).
+    """
     import json
 
     from hindsight_api.config import ENV_LLM_GEMINI_SAFETY_SETTINGS, clear_config_cache
@@ -328,12 +340,7 @@ def test_llm_provider_reads_safety_settings_from_config():
             mock_client_cls.return_value = MagicMock()
             from hindsight_api.engine.llm_wrapper import LLMProvider
 
-            provider = LLMProvider(
-                provider="gemini",
-                api_key="fake-key",
-                base_url="",
-                model="gemini-2.5-flash",
-            )
+            provider = LLMProvider.from_env()
 
             assert provider.gemini_safety_settings == SAMPLE_SAFETY_SETTINGS
 

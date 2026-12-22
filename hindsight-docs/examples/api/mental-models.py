@@ -63,10 +63,10 @@ result = client.create_mental_model(
     bank_id=BANK_ID,
     name="Project Status",
     source_query="What is the current project status?",
-    trigger={"refresh_after_consolidation": True}
+    trigger={"refresh_cron": "0 3 * * *"}
 )
 
-# This mental model will automatically refresh when observations are updated
+# This mental model checks daily at 03:00 UTC and refreshes when scoped memories changed
 print(f"Operation ID: {result.operation_id}")
 # [/docs:create-mental-model-with-trigger]
 
@@ -107,6 +107,23 @@ if mental_model_id:
 
     print(f"Refresh operation ID: {result.operation_id}")
     # [/docs:refresh-mental-model]
+
+
+    # [docs:clear-mental-model]
+    # Clear a mental model's content, then refresh for a full re-synthesis
+    client.clear_mental_model(
+        bank_id=BANK_ID,
+        mental_model_id=mental_model_id
+    )
+
+    # Trigger a fresh full rebuild
+    result = client.refresh_mental_model(
+        bank_id=BANK_ID,
+        mental_model_id=mental_model_id
+    )
+
+    print(f"Full refresh operation ID: {result.operation_id}")
+    # [/docs:clear-mental-model]
 
 
     # [docs:update-mental-model]

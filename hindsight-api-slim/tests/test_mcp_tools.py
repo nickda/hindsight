@@ -90,7 +90,10 @@ _FULL_MENTAL_MODELS = [
         "trigger": {"interval": "daily"},
         "last_refreshed_at": "2026-01-01T00:00:00",
         "created_at": "2026-01-01T00:00:00",
-        "reflect_response": {"text": "Prefers Python", "based_on": {"world_facts": [{"id": "f1", "text": "Python is popular"}]}},
+        "reflect_response": {
+            "text": "Prefers Python",
+            "based_on": {"world_facts": [{"id": "f1", "text": "Python is popular"}]},
+        },
     },
     {
         "id": "mm-2",
@@ -148,18 +151,30 @@ def mock_memory():
     # Retain/recall/reflect
     memory.retain_batch_async = AsyncMock()
     memory.submit_async_retain = AsyncMock(return_value={"operation_id": "op-retain"})
-    memory.recall_async = AsyncMock(return_value=MagicMock(model_dump_json=lambda indent=None: '{"results": []}', model_dump=lambda: {"results": []}))
-    memory.reflect_async = AsyncMock(return_value=MagicMock(model_dump_json=lambda indent=None: '{"text": "reflection"}', model_dump=lambda: {"text": "reflection"}, structured_output=None))
+    memory.recall_async = AsyncMock(
+        return_value=MagicMock(
+            model_dump_json=lambda indent=None: '{"results": []}', model_dump=lambda: {"results": []}
+        )
+    )
+    memory.reflect_async = AsyncMock(
+        return_value=MagicMock(
+            model_dump_json=lambda indent=None: '{"text": "reflection"}',
+            model_dump=lambda: {"text": "reflection"},
+            structured_output=None,
+        )
+    )
 
     # Directive methods
-    memory.list_directives = AsyncMock(return_value=[{"id": "dir-1", "name": "Be concise", "content": "Keep responses short"}])
+    memory.list_directives = AsyncMock(
+        return_value=[{"id": "dir-1", "name": "Be concise", "content": "Keep responses short"}]
+    )
     memory.create_directive = AsyncMock(return_value={"id": "dir-new", "name": "Test", "content": "Test content"})
     memory.delete_directive = AsyncMock(return_value=True)
 
     # Memory browsing methods
     memory.list_memory_units = AsyncMock(return_value={"items": [{"id": "mem-1", "content": "Test"}], "total": 1})
     memory.get_memory_unit = AsyncMock(return_value={"id": "mem-1", "content": "Test memory"})
-    memory.delete_memory_unit = AsyncMock(return_value={"deleted_count": 1})
+    memory.update_memory_unit = AsyncMock(return_value={"id": "mem-1", "state": "valid"})
 
     # Document methods
     memory.list_documents = AsyncMock(return_value={"items": [{"id": "doc-1", "name": "Test Doc"}], "total": 1})
@@ -177,6 +192,10 @@ def mock_memory():
     memory.get_bank_stats = AsyncMock(return_value={"nodes": 100, "links": 50})
     memory.update_bank = AsyncMock(return_value={"id": "test-bank", "name": "Updated"})
     memory.delete_bank = AsyncMock(return_value={"deleted_memories": 10, "deleted_entities": 5})
+
+    # Config resolver (used by update_bank MCP tool for config fields)
+    memory._config_resolver = MagicMock()
+    memory._config_resolver.update_bank_config = AsyncMock()
     memory.list_banks = AsyncMock(return_value=[])
 
     return memory
@@ -309,7 +328,6 @@ class TestMentalModelToolRegistration:
         memory.delete_directive = AsyncMock()
         memory.list_memory_units = AsyncMock(return_value={})
         memory.get_memory_unit = AsyncMock()
-        memory.delete_memory_unit = AsyncMock()
         memory.list_documents = AsyncMock(return_value={})
         memory.get_document = AsyncMock()
         memory.delete_document = AsyncMock()
@@ -343,7 +361,118 @@ class TestMentalModelToolRegistration:
         assert "delete_bank" in tools
         assert "clear_memories" in tools
         assert "sync_retain" in tools
-        assert len(tools) == 30
+        assert "clear_mental_model" in tools
+        assert "update_memory" in tools
+        assert "invalidate_memory" in tools
+        assert len(tools) == 32
+
+    def test_all_tools_have_nonempty_descriptions(self):
+        """Every registered tool must expose a non-empty description.
+
+        Amazon Bedrock's Converse API rejects any toolSpec whose description is
+        an empty string, so a tool with no description breaks every Bedrock
+        request that includes it. This regressed once because update_memory and
+        invalidate_memory used an f-string as their "docstring"
+        (f\"\"\"{_DOC}...\"\"\"), which is an expression rather than a string
+        literal — so __doc__ was None and FastMCP emitted an empty description.
+        """
+        from fastmcp import FastMCP
+
+        memory = MagicMock()
+        # Mock all engine methods that tools reference
+        memory.retain_batch_async = AsyncMock()
+        memory.submit_async_retain = AsyncMock(return_value={"operation_id": "op"})
+        memory.recall_async = AsyncMock(return_value=MagicMock(results=[]))
+        memory.reflect_async = AsyncMock()
+        memory.list_banks = AsyncMock(return_value=[])
+        memory.get_bank_profile = AsyncMock(return_value={})
+        memory.update_bank = AsyncMock()
+        memory.list_mental_models = AsyncMock(return_value=[])
+        memory.get_mental_model = AsyncMock()
+        memory.create_mental_model = AsyncMock()
+        memory.submit_async_refresh_mental_model = AsyncMock()
+        memory.update_mental_model = AsyncMock()
+        memory.delete_mental_model = AsyncMock()
+        memory.list_directives = AsyncMock(return_value=[])
+        memory.create_directive = AsyncMock()
+        memory.delete_directive = AsyncMock()
+        memory.list_memory_units = AsyncMock(return_value={})
+        memory.get_memory_unit = AsyncMock()
+        memory.list_documents = AsyncMock(return_value={})
+        memory.get_document = AsyncMock()
+        memory.delete_document = AsyncMock()
+        memory.list_operations = AsyncMock(return_value={})
+        memory.get_operation_status = AsyncMock()
+        memory.cancel_operation = AsyncMock()
+        memory.list_tags = AsyncMock(return_value={})
+        memory.get_bank_stats = AsyncMock(return_value={})
+        memory.delete_bank = AsyncMock(return_value={})
+
+        # Cover both registration paths: multi-bank (include_bank_id_param=True)
+        # and single-bank (False), since each registers a distinct function.
+        for include_bank_id_param in (True, False):
+            mcp = FastMCP("test")
+            config = MCPToolsConfig(
+                bank_id_resolver=lambda: "bank",
+                include_bank_id_param=include_bank_id_param,
+                tools=None,  # Default - all tools
+            )
+            register_mcp_tools(mcp, memory, config)
+            tools = _tools(mcp)
+            missing = [name for name, tool in tools.items() if not (getattr(tool, "description", None) or "").strip()]
+            assert not missing, (
+                f"tools with empty descriptions (include_bank_id_param={include_bank_id_param}): {missing}"
+            )
+
+    def test_no_mcp_tool_definition_can_lack_a_description(self):
+        """Statically reject any @mcp.tool that would register without a description.
+
+        Complements test_all_tools_have_nonempty_descriptions: that test exercises
+        the *default* tool set at runtime, this one parses the source so it also
+        covers tools gated behind feature flags / non-default configs, and points
+        at the offending line directly. A tool must carry either a ``description=``
+        kwarg on the decorator or a real string-literal docstring. An f-string
+        ``docstring`` (f\"\"\"{_DOC}...\"\"\") is an expression, not a literal, so
+        __doc__ stays None and FastMCP emits an empty description — which Bedrock's
+        Converse API rejects, breaking every request that advertises the tool.
+        """
+        import ast
+        import pathlib
+
+        from hindsight_api import mcp_tools
+
+        source = pathlib.Path(mcp_tools.__file__).read_text()
+        tree = ast.parse(source)
+
+        def is_tool_decorator(dec: ast.expr) -> bool:
+            target = dec.func if isinstance(dec, ast.Call) else dec
+            return isinstance(target, ast.Attribute) and target.attr == "tool"
+
+        def has_valid_docstring(fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
+            first = fn.body[0] if fn.body else None
+            if not isinstance(first, ast.Expr):
+                return False
+            value = first.value
+            # ast.JoinedStr == f-string: __doc__ becomes None, not a docstring.
+            return isinstance(value, ast.Constant) and isinstance(value.value, str) and bool(value.value.strip())
+
+        offenders: list[str] = []
+        for node in ast.walk(tree):
+            if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            tool_decorators = [d for d in node.decorator_list if is_tool_decorator(d)]
+            if not tool_decorators:
+                continue
+            dec = tool_decorators[0]
+            has_description_kwarg = isinstance(dec, ast.Call) and any(k.arg == "description" for k in dec.keywords)
+            if has_description_kwarg or has_valid_docstring(node):
+                continue
+            offenders.append(f"{node.name} (line {node.lineno})")
+
+        assert not offenders, (
+            "@mcp.tool definitions missing a description (need a description= kwarg or a "
+            f"plain-literal docstring, not an f-string): {offenders}"
+        )
 
 
 @pytest.fixture
@@ -538,9 +667,7 @@ class TestGetMentalModelDetail:
         assert "trigger" not in parsed
 
     async def test_get_detail_single_bank_content(self, mcp_server_single_bank, mock_memory):
-        result = await _tools(mcp_server_single_bank)["get_mental_model"].fn(
-            mental_model_id="mm-1", detail="content"
-        )
+        result = await _tools(mcp_server_single_bank)["get_mental_model"].fn(mental_model_id="mm-1", detail="content")
         assert isinstance(result, dict)
         assert "content" in result
         assert "reflect_response" not in result
@@ -947,6 +1074,51 @@ class TestRecallNewParams:
         call_kwargs = mock_memory.recall_async.call_args.kwargs
         assert call_kwargs["question_date"] == datetime(2024, 1, 1, 0, 0, 0, tzinfo=timezone.utc)
 
+    async def test_recall_with_tag_groups_negative_filter(self, mock_memory):
+        """tag_groups with NOT should pass through to engine after Pydantic validation."""
+        from hindsight_api.engine.search.tags import TagGroupNot
+
+        mcp = _make_mcp_server(mock_memory, {"recall"})
+        await _tools(mcp)["recall"].fn(
+            query="test",
+            tag_groups=[{"not": {"tags": ["closeout"], "match": "any_strict"}}],
+        )
+        call_kwargs = mock_memory.recall_async.call_args.kwargs
+        assert "tag_groups" in call_kwargs
+        assert len(call_kwargs["tag_groups"]) == 1
+        group = call_kwargs["tag_groups"][0]
+        assert isinstance(group, TagGroupNot)
+        assert group.filter.tags == ["closeout"]
+
+    async def test_recall_without_tag_groups_no_kwarg(self, mock_memory):
+        """tag_groups omitted should not appear in engine kwargs."""
+        mcp = _make_mcp_server(mock_memory, {"recall"})
+        await _tools(mcp)["recall"].fn(query="test")
+        call_kwargs = mock_memory.recall_async.call_args.kwargs
+        assert "tag_groups" not in call_kwargs
+
+    async def test_recall_tags_and_tag_groups_mutually_exclusive(self, mock_memory):
+        """Passing both tags and tag_groups returns an error and does not call engine."""
+        mcp = _make_mcp_server(mock_memory, {"recall"})
+        result = await _tools(mcp)["recall"].fn(
+            query="test",
+            tags=["project:x"],
+            tag_groups=[{"tags": ["closeout"], "match": "any_strict"}],
+        )
+        assert "mutually exclusive" in result
+        mock_memory.recall_async.assert_not_called()
+
+    async def test_recall_tag_groups_single_bank(self, mock_memory):
+        """tag_groups should also work in single-bank mode."""
+        mcp = _make_mcp_server(mock_memory, {"recall"}, include_bank_id=False)
+        await _tools(mcp)["recall"].fn(
+            query="test",
+            tag_groups=[{"tags": ["scope:work"], "match": "all_strict"}],
+        )
+        call_kwargs = mock_memory.recall_async.call_args.kwargs
+        assert "tag_groups" in call_kwargs
+        assert len(call_kwargs["tag_groups"]) == 1
+
 
 @pytest.mark.asyncio
 class TestReflectNewParams:
@@ -991,6 +1163,78 @@ class TestReflectNewParams:
         call_kwargs = mock_memory.reflect_async.call_args.kwargs
         assert "tags" not in call_kwargs
 
+    async def test_reflect_omits_based_on_by_default_multi_bank(self, mock_memory):
+        based_on = {"world": [{"id": "fact-1", "text": "large provenance payload"}]}
+        mock_memory.reflect_async = AsyncMock(
+            return_value=MagicMock(
+                model_dump_json=lambda indent=None: json.dumps(
+                    {"text": "reflection", "based_on": based_on}, indent=indent
+                ),
+                model_dump=lambda: {"text": "reflection", "based_on": based_on},
+                structured_output=None,
+            )
+        )
+
+        mcp = _make_mcp_server(mock_memory, {"reflect"})
+        result = await _tools(mcp)["reflect"].fn(query="test")
+
+        parsed = json.loads(result)
+        assert parsed == {"text": "reflection"}
+        assert "include_based_on" not in mock_memory.reflect_async.call_args.kwargs
+
+    async def test_reflect_can_include_based_on_multi_bank(self, mock_memory):
+        based_on = {"world": [{"id": "fact-1", "text": "large provenance payload"}]}
+        mock_memory.reflect_async = AsyncMock(
+            return_value=MagicMock(
+                model_dump_json=lambda indent=None: json.dumps(
+                    {"text": "reflection", "based_on": based_on}, indent=indent
+                ),
+                model_dump=lambda: {"text": "reflection", "based_on": based_on},
+                structured_output=None,
+            )
+        )
+
+        mcp = _make_mcp_server(mock_memory, {"reflect"})
+        result = await _tools(mcp)["reflect"].fn(query="test", include_based_on=True)
+
+        parsed = json.loads(result)
+        assert parsed["based_on"] == based_on
+
+    async def test_reflect_omits_based_on_by_default_single_bank(self, mock_memory):
+        based_on = {"world": [{"id": "fact-1", "text": "large provenance payload"}]}
+        mock_memory.reflect_async = AsyncMock(
+            return_value=MagicMock(
+                model_dump_json=lambda indent=None: json.dumps(
+                    {"text": "reflection", "based_on": based_on}, indent=indent
+                ),
+                model_dump=lambda: {"text": "reflection", "based_on": based_on},
+                structured_output=None,
+            )
+        )
+
+        mcp = _make_mcp_server(mock_memory, {"reflect"}, include_bank_id=False)
+        result = await _tools(mcp)["reflect"].fn(query="test")
+
+        assert result == {"text": "reflection"}
+        assert "include_based_on" not in mock_memory.reflect_async.call_args.kwargs
+
+    async def test_reflect_can_include_based_on_single_bank(self, mock_memory):
+        based_on = {"world": [{"id": "fact-1", "text": "large provenance payload"}]}
+        mock_memory.reflect_async = AsyncMock(
+            return_value=MagicMock(
+                model_dump_json=lambda indent=None: json.dumps(
+                    {"text": "reflection", "based_on": based_on}, indent=indent
+                ),
+                model_dump=lambda: {"text": "reflection", "based_on": based_on},
+                structured_output=None,
+            )
+        )
+
+        mcp = _make_mcp_server(mock_memory, {"reflect"}, include_bank_id=False)
+        result = await _tools(mcp)["reflect"].fn(query="test", include_based_on=True)
+
+        assert result["based_on"] == based_on
+
 
 @pytest.mark.asyncio
 class TestMentalModelTrigger:
@@ -1012,9 +1256,7 @@ class TestMentalModelTrigger:
 
     async def test_update_with_trigger(self, mock_memory):
         mcp = _make_mcp_server(mock_memory, {"update_mental_model"})
-        await _tools(mcp)["update_mental_model"].fn(
-            mental_model_id="mm-1", trigger_refresh_after_consolidation=True
-        )
+        await _tools(mcp)["update_mental_model"].fn(mental_model_id="mm-1", trigger_refresh_after_consolidation=True)
         call_kwargs = mock_memory.update_mental_model.call_args.kwargs
         assert call_kwargs["trigger"] == {"refresh_after_consolidation": True}
 
@@ -1102,12 +1344,6 @@ class TestMemoryBrowsingTools:
         result = await _tools(mcp)["get_memory"].fn(memory_id="missing")
         assert "not found" in result
 
-    async def test_delete_memory(self, mock_memory):
-        mcp = _make_mcp_server(mock_memory, {"delete_memory"}, include_bank_id=True)
-        result = await _tools(mcp)["delete_memory"].fn(memory_id="mem-1")
-        assert '"deleted"' in result
-        assert mock_memory.delete_memory_unit.call_args.kwargs["unit_id"] == "mem-1"
-
     async def test_get_memory_invalid_uuid(self, mock_memory):
         mock_memory.get_memory_unit.side_effect = ValueError("Invalid memory_id: 'nonexistent' is not a valid UUID")
         mcp = _make_mcp_server(mock_memory, {"get_memory"}, include_bank_id=True)
@@ -1120,11 +1356,30 @@ class TestMemoryBrowsingTools:
         result = await _tools(mcp)["get_memory"].fn(memory_id="bad")
         assert "not a valid UUID" in result["error"]
 
-    async def test_delete_memory_invalid_uuid(self, mock_memory):
-        mock_memory.delete_memory_unit.side_effect = ValueError("Invalid unit_id: 'bad' is not a valid UUID")
-        mcp = _make_mcp_server(mock_memory, {"delete_memory"}, include_bank_id=True)
-        result = await _tools(mcp)["delete_memory"].fn(memory_id="bad")
-        assert "not a valid UUID" in result
+    async def test_update_memory_edits_fields(self, mock_memory):
+        mcp = _make_mcp_server(mock_memory, {"update_memory"}, include_bank_id=True)
+        await _tools(mcp)["update_memory"].fn(
+            memory_id="mem-1", text="corrected", fact_type="experience", entities=["Alice"]
+        )
+        call_kwargs = mock_memory.update_memory_unit.call_args.kwargs
+        assert call_kwargs["text"] == "corrected"
+        assert call_kwargs["new_fact_type"] == "experience"
+        assert call_kwargs["entities"] == ["Alice"]
+        # update_memory does not change state — that's invalidate_memory's job.
+        assert "state" not in call_kwargs
+
+    async def test_invalidate_memory(self, mock_memory):
+        mock_memory.update_memory_unit.return_value = {"id": "mem-1", "state": "invalidated"}
+        mcp = _make_mcp_server(mock_memory, {"invalidate_memory"}, include_bank_id=True)
+        await _tools(mcp)["invalidate_memory"].fn(memory_id="mem-1", reason="stale")
+        call_kwargs = mock_memory.update_memory_unit.call_args.kwargs
+        assert call_kwargs["state"] == "invalidated"
+        assert call_kwargs["reason"] == "stale"
+
+    async def test_invalidate_memory_restore(self, mock_memory):
+        mcp = _make_mcp_server(mock_memory, {"invalidate_memory"}, include_bank_id=True)
+        await _tools(mcp)["invalidate_memory"].fn(memory_id="mem-1", restore=True)
+        assert mock_memory.update_memory_unit.call_args.kwargs["state"] == "valid"
 
     async def test_list_memories_single_bank(self, mock_memory):
         mcp = _make_mcp_server(mock_memory, {"list_memories"}, include_bank_id=False)
@@ -1265,9 +1520,14 @@ class TestTagsAndBankTools:
     async def test_update_bank(self, mock_memory):
         mcp = _make_mcp_server(mock_memory, {"update_bank"}, include_bank_id=True)
         result = await _tools(mcp)["update_bank"].fn(name="New Name", mission="New Mission")
+        # name is updated via engine
         call_kwargs = mock_memory.update_bank.call_args.kwargs
         assert call_kwargs["name"] == "New Name"
-        assert call_kwargs["mission"] == "New Mission"
+        # mission is routed to config resolver as reflect_mission
+        config_call = mock_memory._config_resolver.update_bank_config.call_args
+        assert config_call.args[1] == {"reflect_mission": "New Mission"}
+        # bank_id is the first positional arg
+        assert config_call.args[0] == "test-bank"
 
     async def test_delete_bank(self, mock_memory):
         mcp = _make_mcp_server(mock_memory, {"delete_bank"}, include_bank_id=True)
@@ -1352,19 +1612,6 @@ class TestOperationErrorHandling:
 class TestDeleteErrorHandling:
     """Error handling tests for delete operations."""
 
-    async def test_delete_memory_engine_error(self, mock_memory):
-        mock_memory.delete_memory_unit.side_effect = RuntimeError("DB error")
-        mcp = _make_mcp_server(mock_memory, {"delete_memory"}, include_bank_id=True)
-        result = await _tools(mcp)["delete_memory"].fn(memory_id="mem-1")
-        assert "error" in result
-        assert "DB error" in result
-
-    async def test_delete_memory_single_bank(self, mock_memory):
-        mcp = _make_mcp_server(mock_memory, {"delete_memory"}, include_bank_id=False)
-        result = await _tools(mcp)["delete_memory"].fn(memory_id="mem-1")
-        assert isinstance(result, dict)
-        assert result["status"] == "deleted"
-
     async def test_delete_document_engine_error(self, mock_memory):
         mock_memory.delete_document.side_effect = RuntimeError("DB error")
         mcp = _make_mcp_server(mock_memory, {"delete_document"}, include_bank_id=True)
@@ -1395,6 +1642,122 @@ class TestUpdateBankVariants:
         mcp = _make_mcp_server(mock_memory, {"update_bank"}, include_bank_id=True)
         result = await _tools(mcp)["update_bank"].fn(name="X")
         assert "error" in result
+
+    async def test_update_bank_config_updates_dict(self, mock_memory):
+        """config_updates dict is passed directly to config resolver."""
+        mcp = _make_mcp_server(mock_memory, {"update_bank"}, include_bank_id=True)
+        await _tools(mcp)["update_bank"].fn(config_updates={"reflect_mission": "Guide reflect output"})
+        config_call = mock_memory._config_resolver.update_bank_config.call_args
+        assert config_call.args[1] == {"reflect_mission": "Guide reflect output"}
+        # name should NOT be updated when not provided
+        mock_memory.update_bank.assert_not_called()
+
+    async def test_update_bank_mission_maps_to_reflect_mission(self, mock_memory):
+        """Deprecated mission param is mapped to reflect_mission in config."""
+        mcp = _make_mcp_server(mock_memory, {"update_bank"}, include_bank_id=True)
+        await _tools(mcp)["update_bank"].fn(mission="My mission")
+        config_call = mock_memory._config_resolver.update_bank_config.call_args
+        assert config_call.args[1] == {"reflect_mission": "My mission"}
+
+    async def test_update_bank_config_reflect_mission_takes_precedence_over_mission(self, mock_memory):
+        """When both mission and config_updates.reflect_mission are provided, config wins."""
+        mcp = _make_mcp_server(mock_memory, {"update_bank"}, include_bank_id=True)
+        await _tools(mcp)["update_bank"].fn(mission="old", config_updates={"reflect_mission": "new"})
+        config_call = mock_memory._config_resolver.update_bank_config.call_args
+        assert config_call.args[1]["reflect_mission"] == "new"
+
+    async def test_update_bank_multiple_config_fields(self, mock_memory):
+        """Multiple config fields can be set in a single config_updates dict."""
+        mcp = _make_mcp_server(mock_memory, {"update_bank"}, include_bank_id=True)
+        await _tools(mcp)["update_bank"].fn(
+            config_updates={
+                "retain_mission": "Extract technical decisions",
+                "disposition_skepticism": 5,
+                "disposition_literalism": 1,
+                "disposition_empathy": 4,
+                "enable_observations": True,
+                "observations_mission": "Focus on preferences",
+                "retain_extraction_mode": "custom",
+                "retain_custom_instructions": "Extract only action items",
+                "retain_chunk_size": 2000,
+                "retain_structured_chunk_size": 5000,
+            }
+        )
+        config_call = mock_memory._config_resolver.update_bank_config.call_args
+        updates = config_call.args[1]
+        assert updates["retain_mission"] == "Extract technical decisions"
+        assert updates["disposition_skepticism"] == 5
+        assert updates["disposition_literalism"] == 1
+        assert updates["disposition_empathy"] == 4
+        assert updates["enable_observations"] is True
+        assert updates["observations_mission"] == "Focus on preferences"
+        assert updates["retain_extraction_mode"] == "custom"
+        assert updates["retain_custom_instructions"] == "Extract only action items"
+        assert updates["retain_chunk_size"] == 2000
+        assert updates["retain_structured_chunk_size"] == 5000
+
+    async def test_update_bank_name_and_config_together(self, mock_memory):
+        """name goes to engine, config_updates goes to config resolver."""
+        mcp = _make_mcp_server(mock_memory, {"update_bank"}, include_bank_id=True)
+        await _tools(mcp)["update_bank"].fn(
+            name="My Bank",
+            config_updates={"reflect_mission": "Reflect guide", "retain_mission": "Retain guide"},
+        )
+        assert mock_memory.update_bank.call_args.kwargs["name"] == "My Bank"
+        updates = mock_memory._config_resolver.update_bank_config.call_args.args[1]
+        assert updates["reflect_mission"] == "Reflect guide"
+        assert updates["retain_mission"] == "Retain guide"
+
+    async def test_update_bank_no_config_call_when_only_name(self, mock_memory):
+        """When only name is provided, config resolver should not be called."""
+        mcp = _make_mcp_server(mock_memory, {"update_bank"}, include_bank_id=True)
+        await _tools(mcp)["update_bank"].fn(name="Just Name")
+        mock_memory.update_bank.assert_called_once()
+        mock_memory._config_resolver.update_bank_config.assert_not_called()
+
+    async def test_update_bank_config_updates_single_bank(self, mock_memory):
+        """config_updates works in single-bank mode too."""
+        mcp = _make_mcp_server(mock_memory, {"update_bank"}, include_bank_id=False)
+        result = await _tools(mcp)["update_bank"].fn(
+            config_updates={"retain_mission": "Extract everything", "disposition_empathy": 5}
+        )
+        assert isinstance(result, dict)
+        config_call = mock_memory._config_resolver.update_bank_config.call_args
+        updates = config_call.args[1]
+        assert updates["retain_mission"] == "Extract everything"
+        assert updates["disposition_empathy"] == 5
+
+    async def test_update_bank_with_bank_id_override(self, mock_memory):
+        """bank_id override routes config update to the correct bank."""
+        mcp = _make_mcp_server(mock_memory, {"update_bank"}, include_bank_id=True)
+        await _tools(mcp)["update_bank"].fn(config_updates={"reflect_mission": "Test"}, bank_id="other-bank")
+        config_call = mock_memory._config_resolver.update_bank_config.call_args
+        assert config_call.args[0] == "other-bank"
+
+    async def test_update_bank_config_resolver_validation_error(self, mock_memory):
+        """ValueError from config resolver (e.g. invalid field) is returned as error."""
+        mock_memory._config_resolver.update_bank_config.side_effect = ValueError(
+            "Cannot override static (server-level) fields: ['database_url']"
+        )
+        mcp = _make_mcp_server(mock_memory, {"update_bank"}, include_bank_id=True)
+        result = await _tools(mcp)["update_bank"].fn(config_updates={"database_url": "bad"})
+        assert "error" in result
+        assert "static" in result
+
+    async def test_update_bank_any_configurable_field(self, mock_memory):
+        """Any field in _CONFIGURABLE_FIELDS is accepted (future-proof)."""
+        mcp = _make_mcp_server(mock_memory, {"update_bank"}, include_bank_id=True)
+        await _tools(mcp)["update_bank"].fn(
+            config_updates={
+                "recall_budget_fixed_low": 100,
+                "consolidation_llm_batch_size": 8,
+                "entity_labels": ["PERSON", "ORG"],
+            }
+        )
+        updates = mock_memory._config_resolver.update_bank_config.call_args.args[1]
+        assert updates["recall_budget_fixed_low"] == 100
+        assert updates["consolidation_llm_batch_size"] == 8
+        assert updates["entity_labels"] == ["PERSON", "ORG"]
 
     async def test_get_bank_stats_engine_error(self, mock_memory):
         mock_memory.get_bank_stats.side_effect = RuntimeError("DB error")
@@ -1436,6 +1799,7 @@ class TestEmptyListReturns:
         mcp = _make_mcp_server(mock_memory, {"list_tags"}, include_bank_id=True)
         result = await _tools(mcp)["list_tags"].fn()
         assert '"items": []' in result or "[]" in result
+
 
 # =========================================================================
 # Bank-Level Tool Filtering Tests
@@ -1547,3 +1911,107 @@ class TestBankToolFiltering:
         # Filter bypassed — config resolver was never consulted, all tools visible
         assert "recall" in visible
         mock_memory_with_resolver._config_resolver.get_bank_config.assert_not_called()
+
+
+@pytest.mark.asyncio
+class TestToolAnnotations:
+    """Every MCP tool must carry read-only / destructive hints (openWorldHint=False)."""
+
+    async def test_read_only_tool(self, mock_memory):
+        ann = _tools(_make_mcp_server(mock_memory, {"recall"}))["recall"].annotations
+        assert ann is not None
+        assert ann.readOnlyHint is True
+        assert ann.openWorldHint is False
+
+    async def test_reflect_is_read_only(self, mock_memory):
+        # reflect synthesizes an answer and persists nothing (memory_engine.reflect_async),
+        # so it carries readOnlyHint=True like recall.
+        ann = _tools(_make_mcp_server(mock_memory, {"reflect"}))["reflect"].annotations
+        assert ann is not None
+        assert ann.readOnlyHint is True
+        assert ann.openWorldHint is False
+
+    async def test_destructive_tool(self, mock_memory):
+        ann = _tools(_make_mcp_server(mock_memory, {"delete_bank"}))["delete_bank"].annotations
+        assert ann is not None
+        assert ann.readOnlyHint is False
+        assert ann.destructiveHint is True
+
+    async def test_write_tool_is_not_destructive(self, mock_memory):
+        ann = _tools(_make_mcp_server(mock_memory, {"retain"}))["retain"].annotations
+        assert ann is not None
+        assert ann.readOnlyHint is False
+        assert ann.destructiveHint is False
+
+    async def test_annotations_apply_in_single_bank_mode(self, mock_memory):
+        ann = _tools(_make_mcp_server(mock_memory, {"recall"}, include_bank_id=False))["recall"].annotations
+        assert ann is not None
+        assert ann.readOnlyHint is True
+
+
+def _reflect_mcp_with_trace(include_bank_id_param: bool):
+    """An MCP server whose reflect returns a result carrying tool_trace/llm_trace."""
+    from fastmcp import FastMCP
+
+    # Mirrors ReflectResult: the agentic loop's trace fields are large and present.
+    reflect_payload = {
+        "text": "answer",
+        "based_on": {"world": []},
+        "tool_trace": [{"tool": "recall", "output": "x" * 1000}],
+        "llm_trace": [{"model": "test", "output": "y" * 1000}],
+        "directives_applied": [{"id": "d1", "name": "Tone", "content": "z" * 1000}],
+    }
+    memory = MagicMock()
+    memory.reflect_async = AsyncMock(
+        return_value=MagicMock(
+            model_dump_json=lambda indent=None: json.dumps(reflect_payload),
+            model_dump=lambda: dict(reflect_payload),
+            structured_output=None,
+        )
+    )
+    mcp = FastMCP("test")
+    config = MCPToolsConfig(
+        bank_id_resolver=lambda: "test-bank",
+        include_bank_id_param=include_bank_id_param,
+        tools={"reflect"},
+    )
+    register_mcp_tools(mcp, memory, config)
+    return mcp
+
+
+def _reflect_result_data(result) -> dict:
+    """The multi-bank reflect returns a JSON string; single-bank returns a dict."""
+    return json.loads(result) if isinstance(result, str) else result
+
+
+@pytest.mark.asyncio
+class TestReflectTraceOmission:
+    """reflect must not leak the agentic tool_trace/llm_trace/directives_applied into MCP responses by default."""
+
+    @pytest.mark.parametrize("multi_bank", [True, False])
+    async def test_trace_omitted_by_default(self, multi_bank):
+        mcp = _reflect_mcp_with_trace(multi_bank)
+        data = _reflect_result_data(await _tools(mcp)["reflect"].fn(query="q"))
+        assert data["text"] == "answer"
+        assert "tool_trace" not in data
+        assert "llm_trace" not in data
+        # directives_applied is built "for the trace" and carries full directive content,
+        # so it must be omitted by default like the other trace fields.
+        assert "directives_applied" not in data
+
+    @pytest.mark.parametrize("multi_bank", [True, False])
+    async def test_trace_included_when_requested(self, multi_bank):
+        mcp = _reflect_mcp_with_trace(multi_bank)
+        data = _reflect_result_data(await _tools(mcp)["reflect"].fn(query="q", include_trace=True))
+        assert "tool_trace" in data
+        assert "llm_trace" in data
+        assert "directives_applied" in data
+
+    @pytest.mark.parametrize("multi_bank", [True, False])
+    async def test_based_on_flag_is_independent_of_trace(self, multi_bank):
+        # include_based_on keeps based_on but must not pull the trace back in.
+        mcp = _reflect_mcp_with_trace(multi_bank)
+        data = _reflect_result_data(await _tools(mcp)["reflect"].fn(query="q", include_based_on=True))
+        assert "based_on" in data
+        assert "tool_trace" not in data
+        assert "directives_applied" not in data

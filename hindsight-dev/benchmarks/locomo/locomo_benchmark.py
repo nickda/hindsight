@@ -7,14 +7,12 @@ Provides dataset, answer generator, and evaluator for the LoComo benchmark.
 import asyncio
 import json
 import os
-import sys
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import pydantic
 from hindsight_api.engine.llm_wrapper import LLMConfig
-from openai import AsyncOpenAI
 
 from benchmarks.common.benchmark_runner import (
     BenchmarkDataset,
@@ -299,7 +297,7 @@ async def run_benchmark(
     max_questions_per_conv: int = None,
     skip_ingestion: bool = False,
     use_reflect: bool = False,
-    conversation: str = None,
+    conversation: list[str] | None = None,
     api_url: str = None,
     max_concurrent_questions_override: int = None,
     only_failed: bool = False,
@@ -316,7 +314,7 @@ async def run_benchmark(
         max_questions_per_conv: Maximum questions per conversation (None for all)
         skip_ingestion: Whether to skip ingestion and use existing data
         use_reflect: Whether to use the reflect API instead of search + LLM
-        conversation: Specific conversation ID to run (e.g., "conv-26")
+        conversation: One or more conversation IDs to run (e.g., ["conv-26", "conv-30"])
         api_url: Optional API URL to connect to (default: use local memory)
         only_failed: If True, only run conversations that have failed questions (is_correct=False)
         only_invalid: If True, only run conversations that have invalid questions (is_invalid=True)
@@ -414,7 +412,6 @@ async def run_benchmark(
         console.print(f"[green]Found {len(filtered_items)} conversations to re-evaluate[/green]")
 
         # Temporarily replace dataset's load method
-        original_load = dataset.load
 
         def filtered_load(path: Path, max_items: Optional[int] = None):
             return filtered_items[:max_items] if max_items else filtered_items
@@ -501,8 +498,6 @@ def generate_markdown_table(results: dict, use_reflect: bool = False):
 
     console = Console()
 
-    category_names = {"1": "Multi-hop", "2": "Single-hop", "3": "Temporal", "4": "Open-domain"}
-
     # Build markdown content
     lines = []
     mode_str = " (Reflect Mode)" if use_reflect else ""
@@ -575,7 +570,11 @@ if __name__ == "__main__":
     parser.add_argument("--skip-ingestion", action="store_true", help="Skip ingestion and use existing data")
     parser.add_argument("--use-reflect", action="store_true", help="Use reflect API instead of search + LLM")
     parser.add_argument(
-        "--conversation", type=str, default=None, help='Run only specific conversation (e.g., "conv-26")'
+        "--conversation",
+        type=str,
+        nargs="+",
+        default=None,
+        help="Run only the listed conversations (e.g., --conversation conv-26 conv-30)",
     )
     parser.add_argument(
         "--api-url",
